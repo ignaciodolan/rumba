@@ -260,7 +260,8 @@ interface Tracker {
 interface Agent {
   // task is one of: triage, draft-criteria, write-checks, fix, relocate-checks, revise, distill-lesson
   // always executed inside the sandbox container, with workdir mounted
-  run(task: AgentTask, workdir: string): Promise<AgentResult>
+  // trial: when the rumba allows trial runs, what the agent calls to see its change run
+  run(task: AgentTask, workdir: string, trial?: Trial): Promise<AgentResult>
 }
 
 interface Environment {
@@ -304,6 +305,8 @@ Two of each of the first three, so the interfaces are proven by a second impleme
   - Anything else (a failed check, an agent error, the machine, the time budget) rejects the relocation. A relocation recorded by an earlier run is forgotten when the branch is made again from the default branch: the branch is reset to the verified change, the original checks and their results stay, and the pull request still opens and says why. The relocation is never a reason not to open the pull request.
 - After `checks_failing`, Rumba records a hash of every check file. If a check file changed during `building`, verification fails. This stops the agent passing by editing the test. The one exception is a revision where the feedback asked for it, described in section 9. **(call)**
 - For URL-based environments, checks read the target from `RUMBA_BASE_URL`.
+- With `verify.trial_runs` set (docker only, off by default), the agent may ask Rumba for trial runs while it fixes or revises: the command `rumba-try` in its sandbox. Rumba freezes the agent's container, commits the working copy as a commit no branch points at, checks that commit out fresh, brings the environment up on it, runs every check and the project's tests, takes the environment down and gives the agent the output. A trial run is advice: it records nothing, costs no fix attempt, and Rumba's own verification after the agent finishes is the only thing that decides. It is carried out by Rumba in the project's environment, not by installing the project in the sandbox, so the agent sees what the verification will see, for a project in any language, and nothing of the project is installed next to the model credential. The request is an empty file whose name is all Rumba reads. **(changed: added after a live run, where an agent that could not run the tests spent every attempt on mistakes one run would have shown)**
+- The fix and revise prompts say that when the ticket intentionally changes behaviour, the project's existing tests that assert the old behaviour are updated to the new one. Rumba's checks are the exception.
 - If the rumba's config names the project's own test command, Rumba runs it once on the default branch before any agent call, and against the change. On the default branch a failure stops the ticket with `needs_human`. Against the change, a timeout or a command that cannot run (exit 124, 126, 127) is an error, not evidence; any other failure counts as a failed fix attempt, so a fix that breaks other tests does not reach `verified`. This applies where the environment can run commands, which means Docker and not Vercel preview. **(call)**
 
 Pull request body:
@@ -369,6 +372,7 @@ environment:
   # command_timeout_minutes: 10  # the limit of each of up, exec and down
 verify:
   test: npm test          # optional: the project's own tests, on the default branch first and against the change
+  trial_runs: 0           # optional, docker only: trial runs the agent may ask for in one fix or revise call
 checks:
   relocate: true          # optional: move the checks into the project's tests before the pull request
 sandbox:
