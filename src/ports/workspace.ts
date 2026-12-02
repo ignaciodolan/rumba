@@ -16,6 +16,13 @@ export interface Workspace {
    * file) or `file` in HEAD is not a regular file.
    */
   commitFile(workdir: string, file: string, content: string, message: string): Promise<string>
+  /**
+   * A new checkout, on no branch, of the workdir's files as they are now: what `commit` would
+   * commit, as a commit of its own that no branch points at. The workdir, its branch and its
+   * index stay as they are. It refuses what `commit` refuses. The caller must make sure that
+   * nothing writes to the workdir meanwhile, and cleans the checkout up.
+   */
+  snapshot(workdir: string): Promise<{ workdir: string; sha: string }>
   reset(workdir: string, sha: string): Promise<void>
   /** The commit the workdir's branch points at. */
   head(workdir: string): Promise<string>

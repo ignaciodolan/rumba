@@ -16,6 +16,7 @@ import {
 } from './build.js'
 import { outsideScopeOf } from './openPullRequest.js'
 import { cleanupQuietly } from './teardown.js'
+import { trialRuns } from './trial.js'
 import { dealtWithUntil } from './trackPullRequest.js'
 
 type Revised = Extract<AgentResult, { kind: 'revise' }>
@@ -216,10 +217,11 @@ async function reviseOnce(r: Round, failures: Failure[], attempt: number): Promi
     // The agent's sandbox cannot run git, so it is given the change so far. Without the rumba's
     // lessons: one an earlier round added here is not merged, and lessons reach an agent only from the default branch.
     const diff = await deps.workspace.diff(workdir, current.baseSha!, MAX_DIFF, [lessonsPath(rumba.name)])
+    const trials = trialRuns(deps, rumba, workdir, { branch: current.branch!, checks: current.checks, lock: lockOf(r), since: r.start, revise: true })
     const result = await deps.agent.run({
       kind: 'revise', ticket, context: rumba.context, environmentKind: rumba.environment.kind, timeoutMs: timeLeft(deps), ...execPrefixOf(rumba),
-      criteria: current.criteria, checks: current.checks, feedback: r.feedback, diff, lockedFiles: r.lock.files, failures, attempt,
-    }, workdir)
+      criteria: current.criteria, checks: current.checks, feedback: r.feedback, diff, lockedFiles: r.lock.files, failures, attempt, ...trials.task,
+    }, workdir, trials.trial)
     if (result.kind !== 'revise') throw new Error(`Agent returned ${result.kind} for a revise task`)
 
     const sha = await deps.workspace.commit(workdir, `fix: ${inertTitle(ticket.title)} (${ticket.ref}), after review`)

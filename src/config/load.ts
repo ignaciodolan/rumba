@@ -16,7 +16,8 @@ export interface RumbaConfig {
   environment:
     | { kind: 'docker'; up: string; exec: string; down: string; protected: string[]; commandTimeoutMinutes: number; minFreeDiskGb: number }
     | { kind: 'vercel-preview'; projectId?: string; protected: string[] }
-  verify: { test?: string }
+  /** test: the project's own tests. trialRuns: how many trial runs the agent may ask for in one fix or revise call; unset, none. */
+  verify: { test?: string; trialRuns?: number }
   /** relocate: move Rumba's checks into the project's own tests once the change is verified. */
   checks: { relocate: boolean }
   /** The container the agent and the URL checks run in: the Node major version of Rumba's sandbox image. */
@@ -89,7 +90,7 @@ async function loadOne(repoRoot: string, name: string): Promise<RumbaConfig> {
       env.kind === 'docker'
         ? { kind: 'docker', up: env.up, exec: env.exec, down: env.down, protected: env.protected, commandTimeoutMinutes: env.command_timeout_minutes, minFreeDiskGb: env.min_free_disk_gb }
         : { kind: 'vercel-preview', ...(env.project_id ? { projectId: env.project_id } : {}), protected: env.protected },
-    verify: c.verify,
+    verify: { ...(c.verify.test === undefined ? {} : { test: c.verify.test }), ...(c.verify.trial_runs > 0 ? { trialRuns: c.verify.trial_runs } : {}) },
     checks: { relocate: c.checks.relocate },
     sandbox: { nodeVersion: c.sandbox.node },
     ...(c.commit_author ? { commitAuthor: c.commit_author } : {}),

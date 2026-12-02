@@ -30,6 +30,9 @@ const vercelEnvironment = z.object({
   protected: z.array(z.string()).default([]),
 })
 
+/** Each trial run brings the project's environment up and takes it down, so a call gets few. */
+export const MAX_TRIAL_RUNS = 10
+
 export const rumbaFileSchema = z
   .object({
     paths: z.array(z.string().min(1)),
@@ -43,7 +46,11 @@ export const rumbaFileSchema = z
       model: z.string().min(1).optional(),
     }),
     environment: z.discriminatedUnion('kind', [dockerEnvironment, vercelEnvironment]),
-    verify: z.object({ test: z.string().min(1).optional() }).default({}),
+    /**
+     * test: the project's own tests. trial_runs: how many times, in one fix or revise call, the
+     * agent may ask Rumba to run the checks and the tests against its working copy; 0 is none.
+     */
+    verify: z.object({ test: z.string().min(1).optional(), trial_runs: z.number().int().min(0).max(MAX_TRIAL_RUNS).default(0) }).default({ trial_runs: 0 }),
     /** relocate: once the change is verified, move Rumba's checks into the project's own tests. */
     checks: z.object({ relocate: z.boolean().default(true) }).default({ relocate: true }),
     sandbox: z.object({ node: nodeMajor.default('22') }).default({ node: '22' }),
@@ -69,6 +76,9 @@ export const rumbaFileSchema = z
   .superRefine((v, ctx) => {
     if (v.tracker.kind === 'linear' && !v.tracker.team) {
       ctx.addIssue({ code: 'custom', path: ['tracker', 'team'], message: 'tracker.team is required when tracker.kind is linear' })
+    }
+    if (v.verify.trial_runs > 0 && v.environment.kind !== 'docker') {
+      ctx.addIssue({ code: 'custom', path: ['verify', 'trial_runs'], message: 'verify.trial_runs needs the docker environment: a trial run runs commands in the project\'s containers' })
     }
   })
 

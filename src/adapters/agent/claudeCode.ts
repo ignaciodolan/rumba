@@ -1,5 +1,6 @@
 import type { Agent, AgentResult, AgentTask } from '../../ports/agent.js'
 import type { Sandbox } from '../../ports/sandbox.js'
+import type { Trial } from '../../ports/trial.js'
 import { runCliAgent } from './cliRun.js'
 import { buildPrompt } from './prompts.js'
 
@@ -18,7 +19,7 @@ export class ClaudeCodeAgent implements Agent {
     this.credential = o.apiKey !== undefined ? { ANTHROPIC_API_KEY: o.apiKey } : { CLAUDE_CODE_OAUTH_TOKEN: o.oauthToken! }
   }
 
-  async run(task: AgentTask, workdir: string): Promise<AgentResult> {
+  async run(task: AgentTask, workdir: string, trial?: Trial): Promise<AgentResult> {
     const command = ['claude', '-p', buildPrompt(task), '--dangerously-skip-permissions']
     if (this.o.model !== undefined) command.push('--model', this.o.model)
     return runCliAgent({
@@ -29,6 +30,7 @@ export class ClaudeCodeAgent implements Agent {
       timeoutMs: this.o.timeoutMs,
       task,
       workdir,
+      ...(trial === undefined ? {} : { trial }),
     })
   }
 }

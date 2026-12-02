@@ -200,6 +200,29 @@ export class GitWorkspace implements Workspace {
   }
 
   /**
+   * Built with a temporary index outside the worktree, read from HEAD and then given every
+   * file of the worktree, as `commit` stages them: what git ignores and `.rumba-out` are left
+   * out, and what `commit` refuses is refused. The commit made from it has HEAD as its parent
+   * and no branch pointing at it, so the worktree's branch, HEAD and index stay as they were.
+   * It is then checked out fresh, in a folder of its own, like any commit under test.
+   */
+  async snapshot(workdir: string): Promise<{ workdir: string; sha: string }> {
+    const wt = await this.worktree(workdir)
+    await this.refuseNestedRepositories(workdir)
+    const head = (await this.inWorktree(wt, workdir, ['rev-parse', '--verify', 'HEAD^{commit}'])).stdout
+    const tree = await withTempIndex(async (index) => {
+      const env = { GIT_INDEX_FILE: index }
+      await this.inWorktree(wt, workdir, ['read-tree', head], [0], env)
+      await this.inWorktree(wt, workdir, ['add', '-A', '--', '.', `:(top,exclude)${OUTPUT_DIR}`], [0], env)
+      await this.refuseLinksOut(wt, workdir, env)
+      return (await this.inWorktree(wt, workdir, ['write-tree'], [0], env)).stdout
+    })
+    // Never pushed, so it needs no author of the project's.
+    const sha = (await this.inWorktree(wt, workdir, ['-c', 'commit.gpgsign=false', 'commit-tree', tree, '-p', head, '-m', 'rumba: trial run'], [0], identityEnv(RUMBA_IDENTITY))).stdout
+    return { workdir: await this.addWorktree(['--detach'], sha, DETACHED), sha }
+  }
+
+  /**
    * git enters a nested repository to see whether it changed, reading that repository's own
    * config and running the filter drivers it defines. So a workdir holding one is refused
    * before any git command walks its files.
@@ -217,12 +240,13 @@ export class GitWorkspace implements Workspace {
    * it really leads in this worktree, through every link on the way, not by its text. Every
    * link in the tree is judged at every commit, because changing a folder elsewhere can
    * redirect an old link. A link a person committed that plainly points outside is theirs to
-   * keep; a link an agent adds may not go through it.
+   * keep; a link an agent adds may not go through it. `env` names the index that holds what
+   * is staged, when it is not the worktree's own.
    */
-  private async refuseLinksOut(wt: Worktree, workdir: string): Promise<void> {
+  private async refuseLinksOut(wt: Worktree, workdir: string, env: Record<string, string> = {}): Promise<void> {
     const base = await this.treeOf(this.bases.get(wt.branch) ?? (await this.inWorktree(wt, workdir, ['merge-base', 'HEAD', `refs/remotes/${this.remote}/${this.defaultBranch}`])).stdout)
     const index = new Map<string, TreeEntry>()
-    for (const record of (await this.inWorktree(wt, workdir, ['ls-files', '-s', '-z'])).stdout.split('\0')) {
+    for (const record of (await this.inWorktree(wt, workdir, ['ls-files', '-s', '-z'], [0], env)).stdout.split('\0')) {
       const tab = record.indexOf('\t')
       if (tab < 0) continue
       const [mode, oid] = record.slice(0, tab).split(' ')

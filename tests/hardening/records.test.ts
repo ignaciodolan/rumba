@@ -59,4 +59,25 @@ describe('recordingAgent', () => {
     expect((await stat(path.join(dir, 'run-3'))).mode & 0o777).toBe(0o700)
     expect((await stat(path.join(dir, 'run-3', '42', '01-fix-attempt-2.md'))).mode & 0o777).toBe(0o600)
   })
+  it('keeps what each trial run told the agent, without keys, and gives the agent the same answer', async () => {
+    const inner = new FakeAgent(); inner.script.fix = { kind: 'fix', summary: 'done' }
+    const told: string[] = []
+    inner.onRun = async (_t, _w, trial) => { told.push((await trial!((fn) => fn())).output, (await trial!((fn) => fn())).output) }
+    let n = 0
+    const trial = async () => ({ exitCode: 1, output: `Trial run ${++n} of 2: c1 failed with sk-secret-1` })
+    await recordingAgent(inner, new FileRunRecords(path.join(dir, 'run-3')), ['sk-secret-1']).run(fixTask, '/w', trial)
+    expect(told).toEqual(['Trial run 1 of 2: c1 failed with sk-secret-1', 'Trial run 2 of 2: c1 failed with sk-secret-1'])
+    const text = await readFile(path.join(dir, 'run-3', '42', '01-fix-attempt-2.md'), 'utf8')
+    expect(text).toContain('## Trial runs'); expect(text).toContain('Trial run 1 of 2: c1 failed with [redacted]'); expect(text).toContain('Trial run 2 of 2')
+    expect(text).not.toContain('sk-secret-1')
+  })
+  it('keeps the trial runs of a call that failed too, and says nothing of them when there were none', async () => {
+    const inner = new FakeAgent(); inner.script.fix = new AgentError('Claude Code timed out')
+    inner.onRun = async (_t, _w, trial) => { await trial?.((fn) => fn()) }
+    const records = new FileRunRecords(path.join(dir, 'run-4'))
+    await expect(recordingAgent(inner, records, []).run(fixTask, '/w', async () => ({ exitCode: 0, output: 'Trial run 1 of 1: every check passed' }))).rejects.toThrow('timed out')
+    await expect(recordingAgent(inner, records, []).run(fixTask, '/w')).rejects.toThrow('timed out')
+    const read = (f: string) => readFile(path.join(dir, 'run-4', '42', f), 'utf8')
+    expect(await read('01-fix-attempt-2.md')).toContain('Trial run 1 of 1: every check passed'); expect(await read('02-fix-attempt-2.md')).not.toContain('Trial runs')
+  })
 })

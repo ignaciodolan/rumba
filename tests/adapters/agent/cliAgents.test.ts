@@ -119,4 +119,22 @@ describe('CLI agents', () => {
     expect(error).toBeInstanceOf(AgentError)
     expect((error as Error).message).toContain('t'.repeat(2000)); expect((error as Error).message).not.toContain('h')
   })
+
+  describe('trial runs', () => {
+    const trial = async () => ({ exitCode: 0, output: 'ok' })
+
+    it('hand the trial of a call to the sandbox, and nothing when the call has none', async () => {
+      for (const agent of [
+        (sandbox: Sandbox) => new ClaudeCodeAgent({ sandbox, apiKey: 'k-1', timeoutMs: 1000 }),
+        (sandbox: Sandbox) => new GeminiCliAgent({ sandbox, apiKey: 'g-1', timeoutMs: 1000 }),
+      ]) {
+        const calls: Call[] = []; const sandbox = stubSandbox(calls, { kind: 'fix', summary: 'ok' })
+        await agent(sandbox).run({ ...fixTask, trialRuns: 2 }, dir, trial)
+        await agent(sandbox).run(fixTask, dir)
+        expect(calls[0]!.trial).toBe(trial); expect('trial' in calls[1]!).toBe(false)
+        // The trial changes nothing else the container gets: the same one credential.
+        expect(Object.keys(calls[0]!.env)).toEqual(Object.keys(calls[1]!.env))
+      }
+    })
+  })
 })
