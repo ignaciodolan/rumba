@@ -68,4 +68,33 @@ describe(dockerAvailable ? 'sandbox image' : 'sandbox image (skipped: Docker is 
     expect(lines).toContain('exit=0')
     expect(lines.at(-1)?.trim()).toBe('0')
   }, 10 * 60_000)
+
+  it.skipIf(!dockerAvailable)('gives a run with a trial the rumba-try command, which reaches Rumba through two folders and nothing else', async () => {
+    // What Docker says of the container while Rumba holds it still.
+    const paused: string[] = []
+    const r = await sandbox.run({
+      workdir: work, env: {}, timeoutMs: 10 * 60_000,
+      command: ['sh', '-c', [
+        'rumba-try; echo "exit=$?"',
+        '( : > /rumba/answers/mine ) 2>/dev/null || echo "the answers cannot be written"',
+        '( : > /usr/local/bin/rumba-try ) 2>/dev/null || echo "the command cannot be changed"',
+      ].join('\n')],
+      trial: async (still) => {
+        await still(async () => {
+          paused.push(execFileSync('docker', ['ps', '--filter', 'status=paused', '--filter', 'name=rumba-', '--format', '{{.Names}}'], { encoding: 'utf8' }).trim())
+        })
+        return { exitCode: 1, output: 'Trial run 1 of 1: Check c1 failed' }
+      },
+    })
+    expect(r.exitCode).toBe(0)
+    const lines = r.output.trim().split('\n')
+    expect(lines).toContain('Trial run 1 of 1: Check c1 failed'); expect(lines).toContain('exit=1')
+    expect(lines).toContain('the answers cannot be written'); expect(lines).toContain('the command cannot be changed')
+    expect(paused).toHaveLength(1); expect(paused[0]).toMatch(/^rumba-[0-9a-f-]{36}$/)
+  }, 15 * 60_000)
+
+  it.skipIf(!dockerAvailable)('gives a run without a trial none of it', async () => {
+    const r = await sh('command -v rumba-try || echo "no rumba-try"; ls -d /rumba 2>/dev/null || echo "no folders"')
+    expect(r.output).toContain('no rumba-try'); expect(r.output).toContain('no folders')
+  }, 10 * 60_000)
 })

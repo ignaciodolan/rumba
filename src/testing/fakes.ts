@@ -326,11 +326,16 @@ export class FakeWorkspace implements Workspace {
 
   private snapshots = 0
 
-  async snapshot(workdir: string): Promise<{ workdir: string; sha: string }> {
+  async snapshot(workdir: string): Promise<string> {
     this.snapshots += 1
-    const copy = `/fake/snapshot/${this.snapshots}`
-    this.log.push(`snapshot ${workdir} ${copy}`)
-    return { workdir: copy, sha: `snap${this.snapshots}` }
+    this.log.push(`snapshot ${workdir}`)
+    return `snap${this.snapshots}`
+  }
+
+  async checkoutDetached(sha: string): Promise<string> {
+    const copy = `/fake/detached/${sha}`
+    this.log.push(`detached ${sha} ${copy}`)
+    return copy
   }
 
   async reset(workdir: string, sha: string): Promise<void> {

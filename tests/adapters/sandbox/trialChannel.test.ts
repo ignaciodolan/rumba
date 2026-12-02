@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, readdir, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile, readdir, stat, symlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { execa } from 'execa'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -112,6 +112,22 @@ describe('openTrialChannel', () => {
     expect(await readFile(path.join(d.answers, '1.code'), 'utf8')).toBe('2')
   })
 
+  it('writes an answer it could not write at first, without running the trial again', async () => {
+    let runs = 0
+    const c = await channel(async () => ({ exitCode: 0, output: `run ${++runs}` }))
+    const d = dirs(c)
+    // Rumba cannot write the answer for now (a full disk, say).
+    const drafts = path.join(path.dirname(d.answers), 'drafts')
+    await chmod(drafts, 0o500)
+    await writeFile(path.join(d.ask, '1.ask'), '')
+    await until(() => runs === 1)
+    await new Promise((r) => setTimeout(r, 40))
+    expect(existsSync(path.join(d.answers, '1.code'))).toBe(false)
+    await chmod(drafts, 0o700)
+    await until(() => existsSync(path.join(d.answers, '1.code')))
+    expect(await readFile(path.join(d.answers, '1.out'), 'utf8')).toBe('run 1\n'); expect(runs).toBe(1)
+  })
+
   it('on close, waits for the trial that is running, starts no other, and removes its folders', async () => {
     let release: () => void = () => {}
     let runs = 0
@@ -160,7 +176,29 @@ describe(`the ${TRIAL_COMMAND} command`, () => {
     release()
     const r = await again
     expect(r.exitCode).toBe(0); expect(r.all).toContain('Picking up the trial run asked for earlier'); expect(r.all).toContain('the answer')
+    // What the agent changed since it asked is not in that run, and it is told so.
+    expect(r.all).toMatch(/as it was when that run was asked for.*not in it/s)
     expect(runs).toBe(1)
+  })
+
+  // The sandbox image's sh is dash, where a failed redirection of a builtin ends the script at once.
+  it.each(['sh', 'dash'].filter((shell) => shell === 'sh' || existsSync('/bin/dash') || existsSync('/usr/bin/dash')))('says so, with exit code 2, when it cannot ask (%s)', async (shell) => {
+    const c = await channel(async () => ({ exitCode: 0, output: '' }))
+    const d = dirs(c)
+    await chmod(d.ask, 0o500)
+    try {
+      const r = await execa(shell, [d.script], { env: { RUMBA_ASK_DIR: d.ask, RUMBA_ANSWERS_DIR: d.answers }, reject: false, all: true, stdin: 'ignore' })
+      expect(r.exitCode).toBe(2); expect(r.all).toContain('could not ask Rumba for a trial run')
+    } finally {
+      await chmod(d.ask, 0o700)
+    }
+  })
+
+  it.skipIf(!existsSync('/bin/dash') && !existsSync('/usr/bin/dash'))('asks, waits and exits with the code of the answer under dash too', async () => {
+    const c = await channel(async () => ({ exitCode: 1, output: 'Check c1: failed' }))
+    const d = dirs(c)
+    const r = await execa('dash', [d.script], { env: { RUMBA_ASK_DIR: d.ask, RUMBA_ANSWERS_DIR: d.answers }, reject: false, all: true, stdin: 'ignore' })
+    expect(r.exitCode).toBe(1); expect(r.all).toContain('Check c1: failed')
   })
 
   it('says so, with exit code 2, where there is nobody to ask', async () => {

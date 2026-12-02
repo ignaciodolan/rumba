@@ -26,7 +26,8 @@ const DEFAULT_POLL_MS = 500
 /**
  * The command, a POSIX shell script. A request whose answer was never shown, because the
  * command was stopped while it waited, is picked up by the next call, so a shell that stops a
- * long command does not cost a run. The two folders can be set from the environment, for tests.
+ * long command does not cost a run; the command then says that the run is the earlier one.
+ * The two folders can be set from the environment, for tests.
  */
 export const TRIAL_SCRIPT = `#!/bin/sh
 # ${TRIAL_COMMAND}: asks Rumba for a trial run of the working copy, waits for it and prints what it found.
@@ -44,13 +45,14 @@ while [ -e "$ask/$n.ask" ] || [ -L "$ask/$n.ask" ]; do
 done
 if [ -z "$id" ]; then
   id=$n
-  if ! : > "$ask/$id.ask"; then
+  # In a subshell: in some shells a redirection that fails ends the script on the spot.
+  if ! ( : > "$ask/$id.ask" ) 2>/dev/null; then
     echo "${TRIAL_COMMAND}: could not ask Rumba for a trial run." >&2
     exit 2
   fi
   echo "Asked Rumba for a trial run of the working copy. This can take several minutes."
 else
-  echo "Picking up the trial run asked for earlier."
+  echo "Picking up the trial run asked for earlier. It ran against the working copy as it was when that run was asked for: what you changed since is not in it."
 fi
 waited=0
 while [ ! -e "$answers/$id.code" ]; do
@@ -59,7 +61,7 @@ while [ ! -e "$answers/$id.code" ]; do
   if [ $((waited % 30)) -eq 0 ]; then echo "Still running after $waited seconds."; fi
 done
 cat "$answers/$id.out"
-: > "$ask/$id.seen"
+( : > "$ask/$id.seen" ) 2>/dev/null
 code=$(cat "$answers/$id.code")
 case "$code" in
   0|1|2) exit "$code" ;;
@@ -101,38 +103,47 @@ export async function openTrialChannel(o: { trial: Trial; still: Still; pollMs?:
   await chmod(script, 0o755)
   await chmod(answers, 0o755)
 
-  const answered = new Set<number>()
+  /** What each request's trial returned, kept until its answer is written. */
+  const results = new Map<number, { exitCode: number; output: string }>()
+  const written = new Set<number>()
   let closed = false
   let pause = wait(0)
 
   const pending = async (): Promise<number[]> => {
     const names = await readdir(ask).catch(() => [] as string[])
     const ids = names.map((name) => REQUEST.exec(name)?.[1]).filter((id): id is string => id !== undefined).map(Number)
-    return ids.filter((id) => !answered.has(id)).sort((a, b) => a - b)
+    return ids.filter((id) => !written.has(id)).sort((a, b) => a - b)
   }
 
+  const put = async (name: string, text: string): Promise<void> => {
+    await writeFile(path.join(drafts, name), text, { mode: 0o644 })
+    await rename(path.join(drafts, name), path.join(answers, name))
+  }
+
+  /** Runs the trial of a request once, then writes its answer. An answer that cannot be written is tried again on the next round, without another trial. */
   const answer = async (id: number): Promise<void> => {
-    let result: { exitCode: number; output: string }
-    try {
-      result = await o.trial(o.still)
-    } catch (e) {
-      result = { exitCode: 2, output: `The trial run could not be carried out: ${e instanceof Error ? e.message : String(e)}` }
+    let result = results.get(id)
+    if (result === undefined) {
+      try {
+        result = await o.trial(o.still)
+      } catch (e) {
+        result = { exitCode: 2, output: `The trial run could not be carried out: ${e instanceof Error ? e.message : String(e)}` }
+      }
+      results.set(id, result)
     }
     const code = result.exitCode === 0 || result.exitCode === 1 ? result.exitCode : 2
-    const put = async (name: string, text: string): Promise<void> => {
-      await writeFile(path.join(drafts, name), text, { mode: 0o644 })
-      await rename(path.join(drafts, name), path.join(answers, name))
-    }
     // The code last: the command waits for it, and then finds the output whole.
     await put(`${id}.out`, result.output.endsWith('\n') ? result.output : `${result.output}\n`)
     await put(`${id}.code`, String(code))
+    written.add(id)
+    results.delete(id)
   }
 
   const serving = (async () => {
     while (!closed) {
       for (const id of await pending()) {
-        if (closed) break
-        answered.add(id)
+        // On close, a trial that has run still gets its answer written; no other is started.
+        if (closed && !results.has(id)) break
         await answer(id).catch(() => undefined)
       }
       if (closed) break

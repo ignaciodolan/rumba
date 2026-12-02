@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { constants, existsSync } from 'node:fs'
-import { lstat, mkdtemp, open, readdir, readFile, readlink, realpath, rm, rmdir } from 'node:fs/promises'
+import { lstat, mkdtemp, open, readdir, readFile, readlink, realpath, rm, rmdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { execa } from 'execa'
@@ -77,6 +77,8 @@ export class GitWorkspace implements Workspace {
   /** Trusted checkouts this instance handed out, by real path. */
   private readonly trusted = new Map<string, Trusted>()
   private setup: Promise<Setup> | undefined
+  /** The prune in progress, if any; see prune. */
+  private pruning: Promise<void> = Promise.resolve()
 
   /** Who commits are made as; asked once, on the first commit. */
   private readonly author: () => Promise<{ name: string; email: string }>
@@ -102,7 +104,7 @@ export class GitWorkspace implements Workspace {
       if (!(await this.branchExists(like))) throw new Error(`Branch ${like} does not exist in ${this.repoRoot}`)
       baseSha = this.bases.get(like) ?? (await this.forkPoint(like))
     }
-    await this.git(['worktree', 'prune'])
+    await this.prune()
     for (const dir of await this.registered(branch)) await this.removeWorktree(dir)
     if (await this.branchExists(branch)) await this.git(['branch', '-D', branch])
     const workdir = await this.addWorktree(['-b', branch], baseSha, branch)
@@ -114,7 +116,7 @@ export class GitWorkspace implements Workspace {
     if (!(await this.branchExists(branch))) throw new Error(`Branch ${branch} does not exist in ${this.repoRoot}`)
     let workdir = [...this.worktrees].find(([dir, wt]) => wt.branch === branch && existsSync(dir))?.[0]
     if (!workdir) {
-      await this.git(['worktree', 'prune'])
+      await this.prune()
       const found = (await this.registered(branch))[0]
       if (found) {
         this.worktrees.set(found, { branch, gitDir: await this.findGitDir(found) })
@@ -159,6 +161,34 @@ export class GitWorkspace implements Workspace {
     )
   }
 
+  /**
+   * `git worktree prune`, which drops the registration of every worktree whose folder, or
+   * whose `.git` file in it, is gone. An agent can delete that file in its working copy, and
+   * a trial run removes checkouts while the agent still works there. So the worktrees this
+   * instance still uses are marked as locked for the length of the prune, which git then
+   * leaves alone. One prune at a time, so that none runs after another removed the marks.
+   */
+  private prune(): Promise<void> {
+    const run = async (): Promise<void> => {
+      const made: string[] = []
+      for (const [dir, wt] of this.worktrees) {
+        // A worktree whose folder is gone is what a prune is for.
+        if (!existsSync(dir)) continue
+        const mark = path.join(wt.gitDir, 'locked')
+        // Exclusive: a mark that is already there is not this prune's to remove.
+        if (await writeFile(mark, 'in use by a running Rumba process\n', { flag: 'wx' }).then(() => true, () => false)) made.push(mark)
+      }
+      try {
+        await this.git(['worktree', 'prune'])
+      } finally {
+        for (const mark of made) await rm(mark, { force: true }).catch(() => undefined)
+      }
+    }
+    const next = this.pruning.then(run, run)
+    this.pruning = next.catch(() => undefined)
+    return next
+  }
+
   private forkPoint(branch: string): Promise<string> {
     return this.git(['merge-base', `refs/heads/${branch}`, `refs/remotes/${this.remote}/${this.defaultBranch}`])
   }
@@ -201,25 +231,33 @@ export class GitWorkspace implements Workspace {
 
   /**
    * Built with a temporary index outside the worktree, read from HEAD and then given every
-   * file of the worktree, as `commit` stages them: what git ignores and `.rumba-out` are left
-   * out, and what `commit` refuses is refused. The commit made from it has HEAD as its parent
-   * and no branch pointing at it, so the worktree's branch, HEAD and index stay as they were.
-   * It is then checked out fresh, in a folder of its own, like any commit under test.
+   * file of the worktree, as `commit` stages them. So it holds what `commit` would commit:
+   * what git ignores and `.rumba-out` are left out, and what `commit` refuses is refused. The commit made from it has HEAD as
+   * its parent and no branch pointing at it, so the worktree's branch, HEAD and index stay as
+   * they were. Nothing is checked out here, so that the caller holds the workdir still only
+   * for as long as git reads it.
    */
-  async snapshot(workdir: string): Promise<{ workdir: string; sha: string }> {
+  async snapshot(workdir: string): Promise<string> {
     const wt = await this.worktree(workdir)
     await this.refuseNestedRepositories(workdir)
     const head = (await this.inWorktree(wt, workdir, ['rev-parse', '--verify', 'HEAD^{commit}'])).stdout
     const tree = await withTempIndex(async (index) => {
       const env = { GIT_INDEX_FILE: index }
+      // Read from HEAD, not copied from the worktree's own index: a copy is newer than the
+      // files it lists, so git would trust it about a file changed in the second it was
+      // checked out, and miss the change. With no file times to trust, git reads every file.
       await this.inWorktree(wt, workdir, ['read-tree', head], [0], env)
       await this.inWorktree(wt, workdir, ['add', '-A', '--', '.', `:(top,exclude)${OUTPUT_DIR}`], [0], env)
       await this.refuseLinksOut(wt, workdir, env)
       return (await this.inWorktree(wt, workdir, ['write-tree'], [0], env)).stdout
     })
     // Never pushed, so it needs no author of the project's.
-    const sha = (await this.inWorktree(wt, workdir, ['-c', 'commit.gpgsign=false', 'commit-tree', tree, '-p', head, '-m', 'rumba: trial run'], [0], identityEnv(RUMBA_IDENTITY))).stdout
-    return { workdir: await this.addWorktree(['--detach'], sha, DETACHED), sha }
+    return (await this.inWorktree(wt, workdir, ['-c', 'commit.gpgsign=false', 'commit-tree', tree, '-p', head, '-m', 'rumba: trial run'], [0], identityEnv(RUMBA_IDENTITY))).stdout
+  }
+
+  /** A new checkout of `sha`, on no branch, alone in a new temp folder, like every checkout of a commit under test. */
+  async checkoutDetached(sha: string): Promise<string> {
+    return this.addWorktree(['--detach'], sha, DETACHED)
   }
 
   /**
@@ -441,7 +479,7 @@ export class GitWorkspace implements Workspace {
       }
     }
     await removeOwnParent(real)
-    await this.git(['worktree', 'prune'])
+    await this.prune()
   }
 
   async cleanupAll(): Promise<void> {

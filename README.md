@@ -83,21 +83,22 @@ The agent then has one more command in its sandbox, `rumba-try`, which takes no 
 
 1. Holds the agent's container still (`docker pause`), so that nothing writes to the working copy.
 2. Commits the working copy as it is, as a commit no branch points at, and lets the container run again. The fix branch does not move.
-3. Checks that commit out fresh, brings the environment up on it, runs every check and then `verify.test`, and takes the environment down. This is isolated as a verification is: `up`, `exec` and `down` run in checkouts of the default branch, and the code reaches a container only through `RUMBA_WORKDIR`.
-4. Prints the result in the agent's shell: each check with its output, the project's tests with the end of theirs, and whether the working copy changes a locked check file or a protected path.
+3. Checks that commit out fresh, and judges it as a verification would before running anything. If it changes a protected path, or, in a fix, a locked check file, no environment comes up: the agent is told which files to put back.
+4. Brings the environment up on the checkout, runs every check and then `verify.test`, and takes the environment down. This is isolated as a verification is: `up`, `exec` and `down` run in checkouts of the default branch, and the code reaches a container only through `RUMBA_WORKDIR`.
+5. Prints the result in the agent's shell: each check with its output, and the project's tests with the end of theirs.
 
 For example, a ticket asks that a chart's month labels start with a capital letter. The agent's first change writes `JAN`, and a trial run shows the check failing with `expected 'Jan'`. Its second change passes the check, and the next trial run shows two of the project's tests failing, because they still expect `jan`. The agent updates those tests, a third trial run passes, and it hands the change over. Rumba's verification then passes at the first attempt. Without trial runs, each of the two mistakes would have been a failed attempt.
 
 What a trial run is, and is not:
 
 - It is advice to the agent. Rumba verifies the change itself after the agent finishes, as always, and only that decides. A trial run records nothing on the ticket and costs no fix attempt. What each one told the agent is kept in the run's records (see [After a run](#after-a-run)).
-- It does not let the agent change a check. The check files are compared with their hashes as in a verification, and the agent is told when its working copy changes one.
+- It does not let the agent change a check. The check files are compared with their hashes as in a verification, and a fix that changes one is told so, and gets no run. In a review round, where a reviewer may have asked for a check to change, the changed check runs, and the agent is reminded of what Rumba asks before it keeps such a change (see [Changing a check after review](#changing-a-check-after-review)).
 - It runs nothing the agent chose. A request carries no content: Rumba runs the ticket's checks and `verify.test`. Unlike a verification, it runs the project's tests even when a check failed, so that one run shows both.
-- It is not free. Each one brings the environment up and takes it down. That time counts toward `minutes_per_ticket`, so a slow environment needs a higher limit, or fewer runs.
+- It is not free. Each one brings the environment up and takes it down. That time counts toward `minutes_per_ticket`, so a slow environment needs a higher limit, or fewer runs. A run that could not be carried out (the environment did not come up, the machine failed) is not counted against the agent's runs, and after two of those in one call no more are tried.
 - It never adds a second environment. A trial run takes the environment lock like any `up` (see [One environment at a time](#one-environment-at-a-time)), and the agent's call does not return to Rumba before its last trial run has taken its environment down.
 - It depends on nothing in the sandbox, so it works for a project in any language its own containers run.
 
-A command that waits for minutes may be stopped by the agent's own shell. The answer is kept: the next `rumba-try` picks up the same run and starts no other.
+A command that waits for minutes may be stopped by the agent's own shell. The answer is kept: the next `rumba-try` picks up the same run and starts no other, and says that the run is of the working copy as it was when it was asked for.
 
 There are no trial runs with the vercel-preview environment, and `verify.trial_runs` is refused there.
 
@@ -398,8 +399,8 @@ Ticket text, and anything the agent reads, is untrusted input, and the coding ag
 - Trial runs (`verify.trial_runs`) let the agent's container ask the Rumba process for something, so the way to ask is kept narrow. Without the setting, none of this exists.
   - The container gets no socket, no port, no variable and no credential for it. It gets two folders of the host, made for that one agent call, and the `rumba-try` script, read-only. To ask, the script puts an empty file in the first folder. Rumba lists that folder and takes a request by its name alone (`1.ask`, `2.ask`); it never opens, reads or follows anything the container put there. Rumba writes the answer in the second folder, which the container can only read.
   - A request carries no content, so the agent chooses nothing about what runs: the ticket's checks and `verify.test`, at most `verify.trial_runs` times in a call.
-  - The working copy is committed while the container is paused, so nothing can change it between Rumba's checks and git's reading, and the rules of any commit hold: no git repository inside it, no symbolic link that leads outside, no hook, no filter. If the container cannot be paused, there is no trial run. The commit is on no branch and is never pushed.
-  - That commit is checked out fresh and given to the environment as in a verification. No host command runs in it, or in the agent's working copy.
+  - The working copy is committed while the container is paused (only the commit; the checkout and the run happen while it works on), so nothing can change it between Rumba's checks and git's reading, and the rules of any commit hold: no git repository inside it, no symbolic link that leads outside, no hook, no filter. If the container cannot be paused, there is no trial run. The commit is on no branch and is never pushed.
+  - That commit is checked out fresh and given to the environment as in a verification. No host command runs in it, or in the agent's working copy. As in a verification, no environment comes up on a commit that changes a protected path, such as a Dockerfile that a compose file building from `RUMBA_WORKDIR` would build.
   - The output goes back into the agent's container, which has network access. It is what the code under test printed in the project's containers, with known secrets replaced by `[redacted]`. Rumba keeps its own keys from the commands that start those containers. A secret your compose file gives a container can be printed by the code under test there, with or without trial runs (see "Code in the project's container" below).
 - A check container gets only what the check needs, such as the preview URL and the Vercel bypass secret. Rumba replaces known secret values with `[redacted]` in check output and error messages before posting or printing them. It keeps at most the last 4,000 characters of each check's output, less when a ticket has several checks, and drops the output altogether if the ticket comment or pull request body would otherwise be too long for the tracker.
 - The agent may not change anything under `.rumba/` or `.github/`, any file named `.env`, or any path in `environment.protected`. A change there fails verification.

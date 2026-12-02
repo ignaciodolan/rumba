@@ -45,14 +45,14 @@ describe('trialRuns', () => {
     expect(r.exitCode).toBe(0)
     expect(r.output).toContain('Trial run 1 of 2'); expect(r.output).toContain('Check c1 (`npm test -- c1`): passed')
     expect(r.output).toContain('Project tests (`npm test`): passed'); expect(r.output).toContain('only that decides')
-    expect(d.workspace.log).toEqual(['snapshot /work /fake/snapshot/1', 'cleanup /fake/snapshot/1'])
-    expect(d.environment.ups).toEqual([{ branch: 'rumba/shop/123', sha: 'snap1', role: 'after' }]); expect(d.environment.upWorkdirs).toEqual(['/fake/snapshot/1'])
+    expect(d.workspace.log).toEqual(['snapshot /work', 'detached snap1 /fake/detached/snap1', 'cleanup /fake/detached/snap1'])
+    expect(d.environment.ups).toEqual([{ branch: 'rumba/shop/123', sha: 'snap1', role: 'after' }]); expect(d.environment.upWorkdirs).toEqual(['/fake/detached/snap1'])
     expect(d.environment.downs).toBe(1); expect(d.environment.commandsRun).toEqual(['npm test'])
     // A trial run never moves the branch and never commits.
     expect(d.workspace.commits).toEqual([]); expect(d.workspace.resets).toEqual([])
   })
 
-  it('takes the snapshot while the sandbox is held still, and nothing else', async () => {
+  it('holds the sandbox still for the commit of the working copy, and for nothing else', async () => {
     const d = makeDeps(); d.environment.passes = () => true
     const held: string[] = []
     const holding: Still = async (fn) => {
@@ -60,7 +60,9 @@ describe('trialRuns', () => {
       try { return await fn() } finally { held.push(...d.workspace.log.slice(before), `ups ${d.environment.ups.length}`, 'moving') }
     }
     await trialRuns(d, trying(), '/work', context(d)).trial!(holding)
-    expect(held).toEqual(['still', 'snapshot /work /fake/snapshot/1', 'ups 0', 'moving'])
+    expect(held).toEqual(['still', 'snapshot /work', 'ups 0', 'moving'])
+    // The checkout of that commit, and everything after, happens while the agent's container runs again.
+    expect(d.workspace.log.slice(1)).toEqual(['detached snap1 /fake/detached/snap1', 'cleanup /fake/detached/snap1'])
   })
 
   it('shows a failing check with its output, and still runs the project tests', async () => {
@@ -80,13 +82,59 @@ describe('trialRuns', () => {
     expect(r.output).not.toContain('s3cret-value'); expect(r.output).toContain('[redacted]')
   })
 
-  it('says when the working copy changes a locked check file or a protected path', async () => {
+  it('brings no environment up on a working copy that changes a protected path, as a verification would not', async () => {
     const d = makeDeps(); d.environment.passes = () => true
-    const c = context(d); d.workspace.hashes = { 'tests/rumba/c1.test.ts': 'CHANGED' }; d.workspace.changed = ['.github/workflows/ci.yml', 'src/a.ts']
+    const c = context(d); d.workspace.changed = ['Dockerfile', '.github/workflows/ci.yml', 'src/a.ts']
+    const rumba = makeRumba({ environment: { ...makeRumba().environment, protected: ['Dockerfile*'] }, verify: { test: 'npm test', trialRuns: 2 } })
+    const r = await trialRuns(d, rumba, '/work', c).trial!(still)
+    expect(r.exitCode).toBe(1)
+    expect(r.output).toMatch(/protected paths: Dockerfile, \.github\/workflows\/ci\.yml\./); expect(r.output).toMatch(/ran nothing/); expect(r.output).toMatch(/Put them back as they were/)
+    expect(r.output).not.toContain('src/a.ts')
+    expect(d.environment.ups).toEqual([]); expect(d.environment.checksRun).toEqual([]); expect(d.environment.commandsRun).toEqual([])
+    expect(d.workspace.log.at(-1)).toBe('cleanup /fake/detached/snap1')
+  })
+
+  it('brings no environment up for a fix whose working copy changes a locked check file', async () => {
+    const d = makeDeps(); d.environment.passes = () => true
+    const c = context(d); d.workspace.hashes = { 'tests/rumba/c1.test.ts': 'CHANGED' }
     const r = await trialRuns(d, trying(), '/work', c).trial!(still)
     expect(r.exitCode).toBe(1)
-    expect(r.output).toMatch(/locked check files.*tests\/rumba\/c1\.test\.ts/); expect(r.output).toMatch(/protected paths.*\.github\/workflows\/ci\.yml/)
-    expect(r.output).not.toContain('src/a.ts')
+    expect(r.output).toMatch(/locked check files: tests\/rumba\/c1\.test\.ts\./); expect(r.output).toMatch(/ran nothing/); expect(r.output).toMatch(/Put them back as they were/)
+    expect(d.environment.ups).toEqual([])
+  })
+
+  it('in a review round, runs a changed check and only says what Rumba will ask of it', async () => {
+    const d = makeDeps(); d.environment.passes = () => true
+    const c = { ...context(d), revise: true }; d.workspace.hashes = { 'tests/rumba/c1.test.ts': 'CHANGED' }
+    const r = await trialRuns(d, trying(), '/work', c).trial!(still)
+    // A reviewer may have asked for the change, so it is no failure and nothing is to be put back.
+    expect(r.exitCode).toBe(0)
+    expect(r.output).toMatch(/changes check files: tests\/rumba\/c1\.test\.ts\./); expect(r.output).toMatch(/only when a reviewer asked for it and you declare it in "checkChanges"/)
+    expect(r.output).not.toMatch(/Put them back/)
+    expect(d.environment.ups).toHaveLength(1); expect(d.environment.checksRun).toEqual(['c1'])
+  })
+
+  it('in a review round too, brings no environment up on a changed protected path', async () => {
+    const d = makeDeps(); const c = { ...context(d), revise: true }; d.workspace.changed = ['.rumba/shop/rumba.yml']
+    const r = await trialRuns(d, trying(), '/work', c).trial!(still)
+    expect(r.exitCode).toBe(1); expect(r.output).toMatch(/protected paths: \.rumba\/shop\/rumba\.yml/); expect(d.environment.ups).toEqual([])
+  })
+
+  it('says that a command that could not run says nothing about the change', async () => {
+    const d = makeDeps(); d.environment.checkResults = [{ passed: false, exitCode: 127, output: 'sh: 1: vitest: not found' }]
+    d.environment.commandResults = [{ exitCode: 126, output: 'permission denied' }]
+    const r = await trialRuns(d, trying(), '/work', context(d)).trial!(still)
+    expect(r.exitCode).toBe(2)
+    expect(r.output).toContain('Check c1 (`npm test -- c1`): could not run (exit 127)'); expect(r.output).toContain('vitest: not found')
+    expect(r.output).toContain('Project tests (`npm test`): could not run (exit 126)'); expect(r.output).toMatch(/says nothing about your change/)
+    expect(r.output).not.toMatch(/Every check passed/)
+  })
+
+  it('counts a real failure before a command that could not run', async () => {
+    const d = makeDeps(); d.environment.checkResults = [{ passed: false, exitCode: 1, output: 'assertion failed' }]
+    d.environment.commandResults = [{ exitCode: 127, output: 'npm: not found' }]
+    const r = await trialRuns(d, trying(), '/work', context(d)).trial!(still)
+    expect(r.exitCode).toBe(1); expect(r.output).toContain('1 of 1 checks failed')
   })
 
   it('refuses once the runs are used up, without touching the environment', async () => {
@@ -102,14 +150,35 @@ describe('trialRuns', () => {
     const d = makeDeps(); d.environment.upError = new InfrastructureError('Another Rumba process held the environment too long')
     const r = await trialRuns(d, trying(), '/work', context(d)).trial!(still)
     expect(r.exitCode).toBe(2); expect(r.output).toMatch(/could not be carried out.*Another Rumba process/s)
-    expect(d.workspace.log).toEqual(['snapshot /work /fake/snapshot/1', 'cleanup /fake/snapshot/1'])
+    expect(d.workspace.log).toEqual(['snapshot /work', 'detached snap1 /fake/detached/snap1', 'cleanup /fake/detached/snap1'])
   })
 
-  it('never throws: a sandbox that cannot be held still means no snapshot and no environment', async () => {
+  it('never throws: a sandbox that cannot be held still means no commit and no environment', async () => {
     const d = makeDeps()
     const r = await trialRuns(d, trying(), '/work', context(d)).trial!(async () => { throw new Error('the container is gone') })
     expect(r.exitCode).toBe(2); expect(r.output).toContain('the container is gone')
     expect(d.environment.ups).toEqual([]); expect(d.workspace.log).toEqual([])
+  })
+
+  it('does not count a run that could not be carried out', async () => {
+    const d = makeDeps(); d.environment.passes = () => true
+    d.environment.upError = new Error('environment up failed (exit 1): the registry timed out')
+    const { trial } = trialRuns(d, trying(1), '/work', context(d))
+    const broken = await trial!(still)
+    expect(broken.exitCode).toBe(2); expect(broken.output).toMatch(/Trial run 1 of 1 could not be carried out/); expect(broken.output).toMatch(/does not count/)
+    d.environment.upError = null
+    const again = await trial!(still)
+    expect(again.exitCode).toBe(0); expect(again.output).toContain('Trial run 1 of 1')
+    expect((await trial!(still)).output).toMatch(/No trial runs are left/)
+  })
+
+  it('stops trying after two runs that could not be carried out', async () => {
+    const d = makeDeps(); d.environment.upError = new Error('environment up failed (exit 1)')
+    const { trial } = trialRuns(d, trying(5), '/work', context(d))
+    expect((await trial!(still)).output).toMatch(/could not be carried out/); expect((await trial!(still)).output).toMatch(/could not be carried out/)
+    const third = await trial!(still)
+    expect(third.exitCode).toBe(2); expect(third.output).toMatch(/Trial runs do not work in this call/)
+    expect(d.workspace.log.filter((l) => l.startsWith('snapshot'))).toHaveLength(2)
   })
 
   it('says so when a check died of the machine, and does not blame the change', async () => {
@@ -138,7 +207,7 @@ describe('trial runs in a fix attempt', () => {
     }
     const s = await build(d, trying(2), makeTicket(), failing(d))
     expect(s.state).toBe('verified')
-    expect(seen).toEqual(['fix runs=2 tests=npm test', '0 snapshot /fake/1/rumba/shop/123 /fake/snapshot/1 from /fake/1/rumba/shop/123'])
+    expect(seen).toEqual(['fix runs=2 tests=npm test', '0 snapshot /fake/1/rumba/shop/123 from /fake/1/rumba/shop/123'])
     // One environment for the trial run, taken down before the one of the verification comes up.
     expect(d.environment.ups.map((u) => u.sha)).toEqual(['snap1', 'sha1']); expect(d.environment.downs).toBe(2)
     expect(d.workspace.commits).toEqual(['fix: A ticket (#123)'])
