@@ -63,9 +63,44 @@ On each run Rumba takes each opted-in ticket as far as it can:
 3. `criteria_ready`: the acceptance criteria are fixed. A bug gets one criterion derived from the report. A feature uses the criteria written on the ticket, in files it names, or in documents native to the tracker. Triage may mark a written criterion that is a constraint rather than a behaviour, such as "nothing calls the network", as not checkable, with a reason. Such a criterion keeps its wording, is listed in the pull request as not verified with that reason, and never counts as passed.
 4. `awaiting_criteria`: a feature whose criteria are not written anywhere. Rumba never treats criteria it wrote itself as approved: it posts them as a draft and waits. Add `rumba-approved` to accept the draft as posted, or write the final criteria in the ticket description under an "Acceptance criteria" heading and then add the label.
 5. `env_ready` → `checks_failing`: the environment is up at the base commit, the agent writes one check per criterion, and every check fails there, as it should.
-6. `building` → `verified`: the agent changes the code on the branch `rumba/<name>/<ticket-id>` until every check passes, and the project's own tests too. Before each attempt the agent is told which checks pass, which fail, and whether only the project's tests failed. It may answer that no change is needed, with a reason; Rumba then verifies the code once more as it stands, and if it still does not pass, the ticket goes to `needs_human` with that reason.
+6. `building` → `verified`: the agent changes the code on the branch `rumba/<name>/<ticket-id>` until every check passes, and the project's own tests too. Before each attempt the agent is told which checks pass, which fail, and whether only the project's tests failed. It is also told that when the ticket intentionally changes behaviour, the project's existing tests that assert the old behaviour must be updated to the new one; Rumba's checks are the exception and stay as written. With `verify.trial_runs` set, it can see its change run before it hands it over (see [Trial runs](#trial-runs)). It may answer that no change is needed, with a reason; Rumba then verifies the code once more as it stands, and if it still does not pass, the ticket goes to `needs_human` with that reason.
 7. `pr_open`: the pull request is open, with a summary of the change written by the agent, `Closes #<n>` for a GitHub issue (a link for Linear), and for each criterion the check's command, its file, and its result before and after the change. Criteria that no command can check are listed as not verified, and the pull request is then opened as a draft. Just before it opens the pull request, Rumba moves its checks into the project's own tests, as described below.
 8. `changes_requested`: a reviewer asked for changes on the pull request. Rumba carries out a review round in the same run, and the ticket goes back to `pr_open`, or to `needs_human`. The pull request can also end in `merged` or `rejected`. See [Review feedback and lessons](#review-feedback-and-lessons).
+
+### Trial runs
+
+The agent's sandbox is not the project's environment. It has a copy of the code, but not the project's installed dependencies, services or settings. So the agent cannot run the checks or the project's tests itself, and it hands over a change it never saw run. Each mistake then costs a whole fix attempt.
+
+`verify.trial_runs` lets the agent ask Rumba to run them while it works. It is off by default, and needs the docker environment:
+
+```yaml
+verify:
+  test: npm test
+  trial_runs: 3
+```
+
+The agent then has one more command in its sandbox, `rumba-try`, which takes no arguments. It may run it up to that many times in one fix or revise call. Each time, Rumba:
+
+1. Holds the agent's container still (`docker pause`), so that nothing writes to the working copy.
+2. Commits the working copy as it is, as a commit no branch points at, and lets the container run again. The fix branch does not move.
+3. Checks that commit out fresh, and judges it as a verification would before running anything. If it changes a protected path, or, in a fix, a locked check file, no environment comes up: the agent is told which files to put back.
+4. Brings the environment up on the checkout, runs every check and then `verify.test`, and takes the environment down. This is isolated as a verification is: `up`, `exec` and `down` run in checkouts of the default branch, and the code reaches a container only through `RUMBA_WORKDIR`.
+5. Prints the result in the agent's shell: each check with its output, and the project's tests with the end of theirs.
+
+For example, a ticket asks that a chart's month labels start with a capital letter. The agent's first change writes `JAN`, and a trial run shows the check failing with `expected 'Jan'`. Its second change passes the check, and the next trial run shows two of the project's tests failing, because they still expect `jan`. The agent updates those tests, a third trial run passes, and it hands the change over. Rumba's verification then passes at the first attempt. Without trial runs, each of the two mistakes would have been a failed attempt.
+
+What a trial run is, and is not:
+
+- It is advice to the agent. Rumba verifies the change itself after the agent finishes, as always, and only that decides. A trial run records nothing on the ticket and costs no fix attempt. What each one told the agent is kept in the run's records (see [After a run](#after-a-run)).
+- It does not let the agent change a check. The check files are compared with their hashes as in a verification, and a fix that changes one is told so, and gets no run. In a review round, where a reviewer may have asked for a check to change, the changed check runs, and the agent is reminded of what Rumba asks before it keeps such a change (see [Changing a check after review](#changing-a-check-after-review)).
+- It runs nothing the agent chose. A request carries no content: Rumba runs the ticket's checks and `verify.test`. Unlike a verification, it runs the project's tests even when a check failed, so that one run shows both.
+- It is not free. Each one brings the environment up and takes it down. That time counts toward `minutes_per_ticket`, so a slow environment needs a higher limit, or fewer runs. A run that could not be carried out (the environment did not come up, the machine failed) is not counted against the agent's runs, and after two of those in one call no more are tried.
+- It never adds a second environment. A trial run takes the environment lock like any `up` (see [One environment at a time](#one-environment-at-a-time)), and the agent's call does not return to Rumba before its last trial run has taken its environment down.
+- It depends on nothing in the sandbox, so it works for a project in any language its own containers run.
+
+A command that waits for minutes may be stopped by the agent's own shell. The answer is kept: the next `rumba-try` picks up the same run and starts no other, and says that the run is of the working copy as it was when it was asked for.
+
+There are no trial runs with the vercel-preview environment, and `verify.trial_runs` is refused there.
 
 ### Moving the checks into the project's tests
 
@@ -107,7 +142,7 @@ A verification that fails is run once more before the failure counts, in a fresh
 
 The same holds on the base commit and in the environment check, where such a failure is never taken as evidence or as "the tests already fail". A run that dies partway leaves a lease, which the next run clears once it is older than `minutes_per_ticket` plus the environment's `command_timeout_minutes` plus 5 minutes; that also counts one error. A ticket that threw counts toward `max_tickets_per_run` like one that advanced.
 
-`minutes_per_ticket` bounds the whole ticket. Each agent call and each environment command gets at most the time the ticket has left, and a call cut short by that ends the ticket in `needs_human` with the reason, not in an error. Taking the environment down is the exception: it always gets its full `command_timeout_minutes`, so a ticket that ran out of time leaves no containers running.
+`minutes_per_ticket` bounds the whole ticket. Each agent call and each environment command gets at most the time the ticket has left, a trial run's commands included, and a call cut short by that ends the ticket in `needs_human` with the reason, not in an error. Taking the environment down is the exception: it always gets its full `command_timeout_minutes`, so a ticket that ran out of time leaves no containers running.
 
 Rumba never merges. A person reviews and merges the pull request.
 
@@ -161,7 +196,7 @@ shop 42 changes_requested → pr_open
 In a round:
 
 - The round starts from the pull request's head, so commits a person pushed to the branch are kept.
-- The agent revises the change on the same branch, with the feedback and the change so far in front of it. It has up to `max_fix_attempts` attempts, each verified as in building.
+- The agent revises the change on the same branch, with the feedback and the change so far in front of it. It has up to `max_fix_attempts` attempts, each verified as in building. With `verify.trial_runs` set, it can ask for trial runs in each of them, as in building.
 - When the change is verified, Rumba pushes it to the same pull request, without force. It updates the evidence in the pull request body, and replies on the pull request with one line per piece of feedback: what changed, or why not. The ticket goes back to `pr_open`.
 - The agent may answer that no change is needed, with a reason. Rumba then posts the reason and the replies, pushes nothing, and the ticket goes back to `pr_open`. This counts as a round, not as a failed one.
 - When every attempt fails, the branch goes back to where the round started, nothing is pushed, and the ticket goes to `needs_human`, with each attempt listed on the ticket.
@@ -245,6 +280,7 @@ environment:
   # protected: ["Makefile"]
 verify:
   test: npm test            # optional: the project's own tests, run on the default branch first and against the change
+  trial_runs: 3             # optional, docker only: trial runs the agent may ask for in one fix or revise call; 0 (the default) is none
 checks:
   relocate: true            # optional: move Rumba's checks into the project's tests before the pull request
 sandbox:
@@ -272,8 +308,9 @@ labels:                     # optional: rename the labels
 - `environment.protected`: globs of files the agent may not change. The docker default is the files that define the containers (`docker-compose*.y*ml`, `compose*.y*ml`, `Dockerfile*`, `*.dockerfile`, `.dockerignore`); the vercel-preview default is none. Setting the list replaces the default. Anything under `.rumba/` or `.github/`, and any file named `.env` at any depth, is always protected.
 - `environment.command_timeout_minutes` (docker): the limit of each of `up`, `exec` and `down`, 10 minutes by default. A check or `verify.test` runs through `exec`, so a slow test suite needs a higher value. No command outlasts the ticket's time either, except `down`.
 - `verify.test`: the project's own tests. Rumba runs them once on the default branch before any agent call, and against every fix.
+- `verify.trial_runs` (docker): how many times, in one fix or revise call, the agent may ask Rumba to run the checks and `verify.test` in the project's environment against its working copy, from 0 to 10. 0, the default, is none, and the agent then works as before. See [Trial runs](#trial-runs).
 - `checks.relocate`: whether Rumba moves its checks into the project's own test layout once the change is verified, `true` by default. See "Moving the checks into the project's tests" above. With `false`, the checks stay in the files the agent first wrote them in.
-- `sandbox.node`: the Node major version (20 or later) of Rumba's sandbox image, the container the agent and the URL checks run in. Rumba always builds that image from its own Dockerfile, never from your repository; this setting only picks the Node version. The image has pnpm and yarn through corepack, at the version your `package.json` pins.
+- `sandbox.node`: the Node major version (20 or later) of Rumba's sandbox image, the container the agent and the URL checks run in. Rumba always builds that image from its own Dockerfile, never from your repository; this setting only picks the Node version. The image has pnpm and yarn through corepack, at the version your `package.json` pins. It does not hold your project's dependencies or services, so the agent cannot run your tests in it; `verify.trial_runs` lets it ask Rumba to run them in the project's environment instead.
 - `environment.min_free_disk_gb` (docker): before `up`, Rumba measures the disk Docker has left, from inside a tiny `busybox` container, and stops with "Not enough disk space for Docker" below this, 5 GB by default. This counts as an infrastructure error. 0 skips the check. When the measurement cannot run (no network to pull `busybox` the first time, say), the check is skipped.
 - `commit_author`: who Rumba's commits are made as. `RUMBA_COMMIT_AUTHOR_NAME` and `RUMBA_COMMIT_AUTHOR_EMAIL`, set together, win over it. Without either, Rumba commits as the git identity of the clone it runs from: the `user.name` and `user.email` git would use there, from the clone's own config or your global one, when both are set. That is usually you, so integrations that check the commit author (a Vercel project that only builds commits by its members, say) recognise it as they recognise your own commits. The address goes into every commit Rumba pushes, as it does in yours; set `commit_author` to use another one. When the clone has no identity, Rumba commits as the GitHub account it runs as, with that account's `<id>+<login>@users.noreply.github.com` address, which Vercel may not match to your Vercel user; and when that account cannot be looked up, as `Rumba <rumba@users.noreply.github.com>`.
 - `limits.minutes_per_ticket` bounds the whole ticket, as described above.
@@ -314,7 +351,7 @@ Rules for whoever writes `rumba.yml` and the compose file:
 
 - Give `RUMBA_WORKDIR` to Docker only, as a mount source or a build context. Never read or run anything under it on the host: no `sh "$RUMBA_WORKDIR/scripts/up.sh"`, no `env_file: ${RUMBA_WORKDIR}/.env`, no `--project-directory "$RUMBA_WORKDIR"`, no `-f "$RUMBA_WORKDIR/compose.yml"`.
 - Mount `RUMBA_WORKDIR` itself, not a folder below it. A folder below it is a path the agent controls.
-- `exec` must run its argument inside a container, as `docker compose exec -T <service>` does. Rumba runs every check and `verify.test` as `<exec> sh -c '<command>'`, so the container needs `sh`, and the command runs in the container's working directory. The agent is told this, and that it cannot run the checks in its own sandbox.
+- `exec` must run its argument inside a container, as `docker compose exec -T <service>` does. Rumba runs every check and `verify.test` as `<exec> sh -c '<command>'`, so the container needs `sh`, and the command runs in the container's working directory. The agent is told this, and that it cannot run the checks in its own sandbox; with `verify.trial_runs` set, it is told how to ask Rumba for a trial run.
 - `up` may call a script or `make`: it is the default branch's copy that runs.
 - Do not give a container the folder the commands run in (`.` or a folder of it) to write to. Mount what you need from it read-only (`./nginx.conf:/etc/nginx/nginx.conf:ro`). `up` is the one command that runs while its own containers start, so if a container can write to that folder, it can change a file `up` has yet to read. When `up` returns, Rumba compares the folder with its commit, file by file; if anything was changed, added or removed, the run stops, the environment is taken down and the ticket counts an error. That also means `up` itself must not write into the folder it runs in.
 
@@ -340,11 +377,13 @@ A missing key fails that rumba with a message naming the variable and why the ru
 
 ## After a run
 
-Every agent call leaves a record: which task and attempt it was, the agent's result with its summary, and the last 20,000 characters of what it printed, or the error it ended with. The records are kept under `<RUMBA_HOME>/runs/<run id>/<ticket>/`, one file per call, such as `03-fix-attempt-2.md`, readable only by your user, with every key Rumba knows replaced by `[redacted]`. `rumba run` prints the folder at the end of each rumba's run.
+Every agent call leaves a record: which task and attempt it was, the agent's result with its summary, what each trial run told it, and the last 20,000 characters of what it printed, or the error it ended with. The records are kept under `<RUMBA_HOME>/runs/<run id>/<ticket>/`, one file per call, such as `03-fix-attempt-2.md`, readable only by your user, with every key Rumba knows replaced by `[redacted]`. `rumba run` prints the folder at the end of each rumba's run.
 
 ## One environment at a time
 
 Docker environments on one machine compete for its memory and disk. A test suite run by two environments at once can make Docker's out-of-memory killer fail a correct fix. So a Rumba process holds a lock file, `<RUMBA_HOME>/environment.lock`, from before `up` until after `down`, and another Rumba process on the same machine waits for it. The wait counts toward the ticket's time. The lock holds the process id of its owner and is removed when that process releases it or exits. A lock left by a process that is gone, after a crash or a `kill -9`, is taken over, and so is a lock file nobody can read once it is a few seconds old. Waiting longer than the ticket's time counts as an infrastructure error. Processes on other machines, or in other containers, are not covered.
+
+A trial run is an environment like any other: it takes the same lock from before its `up` until after its `down`. Within one Rumba process, environments come one after another. An agent's call ends only once its last trial run has taken its environment down, and the verification starts after that.
 
 Pull requests opened with the default GitHub Actions token do not start the repository's own CI. Set `RUMBA_GITHUB_TOKEN` to a fine-grained token or a GitHub App token to get CI on Rumba's pull requests.
 
@@ -355,8 +394,14 @@ Ticket text, and anything the agent reads, is untrusted input, and the coding ag
 - Only people who can label tickets can opt a ticket in or approve criteria.
 - Review feedback is untrusted too. Only feedback from people with write access counts, and nothing from anyone else is stored or passed on. In the agent's prompt, feedback is fenced and marked as input from reviewers. What Rumba posts from the agent, such as its replies, is made inert: HTML is escaped, and mentions, issue references and images are broken.
 - Only Rumba writes a lesson, after cleaning it. The agent still may not change anything under `.rumba/`.
-- The agent runs in a throwaway container with only the working copy of the fix branch mounted. That container gets one model credential, the API key or the Claude Code token, and nothing else. Tracker, GitHub and Vercel tokens stay in the Rumba process, which does the pushing and commenting itself.
+- The agent runs in a throwaway container with only the working copy of the fix branch mounted, and, with trial runs on, the two folders and the script described below. That container gets one model credential, the API key or the Claude Code token, and nothing else. Tracker, GitHub and Vercel tokens stay in the Rumba process, which does the pushing and commenting itself.
 - The container has network access, because the agent must reach its model and install packages. Restricting it is not built.
+- Trial runs (`verify.trial_runs`) let the agent's container ask the Rumba process for something, so the way to ask is kept narrow. Without the setting, none of this exists.
+  - The container gets no socket, no port, no variable and no credential for it. It gets two folders of the host, made for that one agent call, and the `rumba-try` script, read-only. To ask, the script puts an empty file in the first folder. Rumba lists that folder and takes a request by its name alone (`1.ask`, `2.ask`); it never opens, reads or follows anything the container put there. Rumba writes the answer in the second folder, which the container can only read.
+  - A request carries no content, so the agent chooses nothing about what runs: the ticket's checks and `verify.test`, at most `verify.trial_runs` times in a call.
+  - The working copy is committed while the container is paused (only the commit; the checkout and the run happen while it works on), so nothing can change it between Rumba's checks and git's reading, and the rules of any commit hold: no git repository inside it, no symbolic link that leads outside, no hook, no filter. If the container cannot be paused, there is no trial run. The commit is on no branch and is never pushed.
+  - That commit is checked out fresh and given to the environment as in a verification. No host command runs in it, or in the agent's working copy. As in a verification, no environment comes up on a commit that changes a protected path, such as a Dockerfile that a compose file building from `RUMBA_WORKDIR` would build.
+  - The output goes back into the agent's container, which has network access. It is what the code under test printed in the project's containers, with known secrets replaced by `[redacted]`. Rumba keeps its own keys from the commands that start those containers. A secret your compose file gives a container can be printed by the code under test there, with or without trial runs (see "Code in the project's container" below).
 - A check container gets only what the check needs, such as the preview URL and the Vercel bypass secret. Rumba replaces known secret values with `[redacted]` in check output and error messages before posting or printing them. It keeps at most the last 4,000 characters of each check's output, less when a ticket has several checks, and drops the output altogether if the ticket comment or pull request body would otherwise be too long for the tracker.
 - The agent may not change anything under `.rumba/` or `.github/`, any file named `.env`, or any path in `environment.protected`. A change there fails verification.
 - What runs on the host, and what it reads. Rumba starts three kinds of process on the host: the docker environment's `up`, `exec` and `down`, `docker`, and `git`.
@@ -364,7 +409,7 @@ Ticket text, and anything the agent reads, is untrusted input, and the coding ag
   - The code under test reaches a container as a mount or as a build context, and nothing else. The protected paths are a second layer, not the boundary.
   - `docker` is given a folder an agent wrote to as a mount source, or as a build context if the compose file says so. It does not read configuration from it.
   - `git` does read the agent's files: it must, to commit them and to check the commit out. It reads them as content, never as configuration or as a list of what to run. Rumba names the repository explicitly, runs no hooks, and refuses a working copy that holds another git repository before git can enter it. No filter, diff or merge driver runs on those files: git attributes are taken from nowhere in the working copy or the commit, no attributes file of the user is read, the user's and the system's git config are not read by the commands that read or check out those files, and every filter driver in the repository's own git config is switched off for them.
-  - The Rumba process itself reads one file from the agent's working copy: the agent's result, `.rumba-out/result.json`. It is read as data, only if it is a regular file in a regular folder, and checked against a fixed shape. It also reads the files a check names, to hash them, and the text of symbolic links, without following them.
+  - The Rumba process itself reads one file from the agent's working copy: the agent's result, `.rumba-out/result.json`. It is read as data, only if it is a regular file in a regular folder, and checked against a fixed shape. It also reads the files a check names, to hash them, and the text of symbolic links, without following them. With trial runs on, it lists the names in the request folder, and reads nothing in it.
   - Rumba deletes a checkout with a walk that cannot be led outside it, even if a container that did not stop is still writing to it. If a checkout cannot be deleted, it is left in the temporary folder.
 - What this does not cover:
   - A compose file or `rumba.yml` that breaks the rules in "The docker environment" above. Rumba cannot check them.

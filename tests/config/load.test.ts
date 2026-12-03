@@ -149,3 +149,26 @@ describe('lessons in the context', () => {
     expect((await loadRumba(repo, 'shop')).context).toBe('Shop is the storefront.\n\n- Round order totals in the service.\n  From https://example.test/pr/42')
   })
 })
+
+describe('verify.trial_runs', () => {
+  it('is off unless the rumba sets it', async () => {
+    await write('.rumba/shop/rumba.yml', `${minimal}verify: { test: "npm test" }\n`)
+    expect((await loadRumbas(root))[0]!.verify).toEqual({ test: 'npm test' })
+    await write('.rumba/shop/rumba.yml', minimal)
+    expect((await loadRumbas(root))[0]!.verify).toEqual({})
+    await write('.rumba/shop/rumba.yml', `${minimal}verify: { trial_runs: 0 }\n`)
+    expect((await loadRumbas(root))[0]!.verify).toEqual({})
+  })
+  it('reads the number of trial runs', async () => {
+    await write('.rumba/shop/rumba.yml', `${minimal}verify: { test: "npm test", trial_runs: 3 }\n`)
+    expect((await loadRumbas(root))[0]!.verify).toEqual({ test: 'npm test', trialRuns: 3 })
+  })
+  it.each(['-1', '1.5', '11', '"two"', 'true'])('rejects verify.trial_runs: %s', async (v) => {
+    await write('.rumba/shop/rumba.yml', `${minimal}verify: { trial_runs: ${v} }\n`)
+    await expect(loadRumbas(root)).rejects.toThrow(/^shop: verify\.trial_runs/)
+  })
+  it('rejects trial runs with an environment that cannot run commands', async () => {
+    await write('.rumba/shop/rumba.yml', `${minimal.replace(/environment: .*/, 'environment: { kind: vercel-preview, project_id: prj_1 }')}verify: { trial_runs: 2 }\n`)
+    await expect(loadRumbas(root)).rejects.toThrow(/^shop: verify\.trial_runs: verify\.trial_runs needs the docker environment/)
+  })
+})

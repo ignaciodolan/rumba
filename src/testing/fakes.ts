@@ -9,6 +9,7 @@ import type { CodeHost, FeedbackItem, LabelAdded, PullRequestDraft, PullRequestI
 import type { Deps } from '../ports/deps.js'
 import type { EnvHandle, EnvRef, Environment } from '../ports/environment.js'
 import type { Tracker } from '../ports/tracker.js'
+import type { Trial } from '../ports/trial.js'
 import type { Workspace } from '../ports/workspace.js'
 
 type Role = EnvRef['role']
@@ -111,12 +112,18 @@ export class FakeAgent implements Agent {
   calls: AgentTask[] = []
   /** The workdir of each call, in order. */
   workdirs: string[] = []
+  /** The trial given with each call, in order. */
+  trials: (Trial | undefined)[] = []
+  /** When set, runs during each call, before the scripted result is returned: what the agent does while it works. */
+  onRun: ((task: AgentTask, workdir: string, trial?: Trial) => Promise<void>) | undefined = undefined
   script: Partial<Record<AgentTaskKind, AgentResult | Error | (AgentResult | Error)[]>> = {}
   private played: Partial<Record<AgentTaskKind, number>> = {}
 
-  async run(task: AgentTask, workdir: string): Promise<AgentResult> {
+  async run(task: AgentTask, workdir: string, trial?: Trial): Promise<AgentResult> {
     this.calls.push(task)
     this.workdirs.push(workdir)
+    this.trials.push(trial)
+    await this.onRun?.(task, workdir, trial)
     const entry = this.script[task.kind]
     if (entry === undefined) throw new Error(`FakeAgent has no script for task kind ${task.kind}`)
     let item: AgentResult | Error
@@ -315,6 +322,20 @@ export class FakeWorkspace implements Workspace {
     const sha = `file${this.fileCommits.length}`
     this.move(workdir, sha)
     return sha
+  }
+
+  private snapshots = 0
+
+  async snapshot(workdir: string): Promise<string> {
+    this.snapshots += 1
+    this.log.push(`snapshot ${workdir}`)
+    return `snap${this.snapshots}`
+  }
+
+  async checkoutDetached(sha: string): Promise<string> {
+    const copy = `/fake/detached/${sha}`
+    this.log.push(`detached ${sha} ${copy}`)
+    return copy
   }
 
   async reset(workdir: string, sha: string): Promise<void> {

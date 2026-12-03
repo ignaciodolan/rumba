@@ -6,9 +6,11 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execa } from 'execa'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { runCliAgent } from '../../src/adapters/agent/cliRun.js'
 import { DockerEnvironment, shellRunner } from '../../src/adapters/environment/docker.js'
 import { dockerDisk, dockerProbe } from '../../src/adapters/environment/dockerProbe.js'
 import { HostLock } from '../../src/adapters/environment/hostLock.js'
+import { DockerSandbox } from '../../src/adapters/sandbox/docker.js'
 import { GitWorkspace } from '../../src/adapters/workspace/git.js'
 import { loadRumba, type RumbaConfig } from '../../src/config/load.js'
 import { runRumba } from '../../src/core/runner.js'
@@ -16,6 +18,7 @@ import { encodeStateComment } from '../../src/core/stateComment.js'
 import type { Agent, AgentResult, AgentTask } from '../../src/ports/agent.js'
 import type { Deps } from '../../src/ports/deps.js'
 import type { FeedbackItem, PullRequestInfo } from '../../src/ports/codeHost.js'
+import type { Trial } from '../../src/ports/trial.js'
 import { FakeCodeHost, FakeTracker } from '../../src/testing/fakes.js'
 
 const FIXTURE = fileURLToPath(new URL('../../fixtures/planted-bug', import.meta.url))
@@ -134,6 +137,39 @@ class ScriptedAgent implements Agent {
       default:
         throw new Error(`scripted agent has no answer for ${task.kind}`)
     }
+  }
+}
+
+/**
+ * What an agent that tries its change does in its shell, with `sed` in place of a model. Its
+ * first fix has the letters in the wrong case; the trial run shows it. Its second fix is
+ * right, and the trial run shows a test of the project that still asserts the old behaviour.
+ * It updates that test, tries once more, and only then hands the change over.
+ */
+const TRYING_FIX = [
+  "sed -i \"s/.join('-')/.join('-').toUpperCase()/\" src/slug.js",
+  'rumba-try; echo "first try exited with $?"',
+  "sed -i 's/.toUpperCase()/.toLowerCase()/' src/slug.js",
+  'rumba-try; echo "second try exited with $?"',
+  "sed -i \"s/'Rumba-Rocks'/'rumba-rocks'/\" test/titles.test.js",
+  'rumba-try; echo "third try exited with $?"',
+  'mkdir -p .rumba-out',
+  'echo \'{"kind":"fix","summary":"Lower-case the slug, and update the test that expected the old case."}\' > .rumba-out/result.json',
+].join('\n')
+
+/** The scripted agent, except that it fixes from inside a real sandbox container, as a CLI agent does, and may ask for trial runs there. */
+class TryingAgent extends ScriptedAgent {
+  /** What the container printed during the fix. */
+  transcript = ''
+  private readonly sandbox = new DockerSandbox({ image: 'busybox:1.36.1' })
+
+  override async run(task: AgentTask, workdir: string, trial?: Trial): Promise<AgentResult> {
+    if (task.kind !== 'fix') return super.run(task, workdir)
+    this.workdirs.add(workdir)
+    this.tasks.push(structuredClone(task))
+    const result = await runCliAgent({ sandbox: this.sandbox, name: 'The shell agent', command: ['sh', '-c', TRYING_FIX], env: {}, timeoutMs: 280_000, task, workdir, ...(trial === undefined ? {} : { trial }) })
+    this.transcript = result.transcript ?? ''
+    return result
   }
 }
 
@@ -267,6 +303,60 @@ describe(dockerAvailable ? 'planted bug, end to end' : 'planted bug, end to end 
     expect(projects.size).toBe(5)
     for (const d of hostDirs) { expect(agent.workdirs.has(d)).toBe(false); expect(envWorkdirs.has(d)).toBe(false) }
   }, 300_000)
+
+  it.skipIf(!dockerAvailable)('lets the agent try its change in the project\'s environment before it hands it over', async () => {
+    // A test of the project that asserts the behaviour the ticket changes.
+    await writeFile(path.join(repoRoot, 'test', 'titles.test.js'), [
+      "import { test } from 'node:test'", "import assert from 'node:assert/strict'", "import { slugify } from '../src/slug.js'", '',
+      "test('makes a slug of a title', () => {", "  assert.equal(slugify('Rumba Rocks'), 'Rumba-Rocks')", '})', '',
+    ].join('\n'))
+    await commitToMain('test: slugs of titles')
+    const trying = new TryingAgent()
+    agent = trying
+    const config: RumbaConfig = { ...rumba, verify: { ...rumba.verify, trialRuns: 3 }, checks: { relocate: false } }
+    deps = depsFor(config, trying)
+    // What Docker says of the agent's container while Rumba copies its working copy.
+    const pausedDuringCopy: string[] = []
+    const snapshot = deps.workspace.snapshot.bind(deps.workspace)
+    deps.workspace.snapshot = async (workdir) => {
+      pausedDuringCopy.push((await execa('docker', ['ps', '--filter', 'status=paused', '--filter', 'name=rumba-', '--format', '{{.Names}}'], { stdin: 'ignore' })).stdout.trim())
+      return snapshot(workdir)
+    }
+
+    const r = await runRumba(deps, config)
+
+    expect(r.advanced).toEqual([{ ticket: '1', from: 'queued', to: 'pr_open' }])
+    const fixTask = trying.tasks.find((t) => t.kind === 'fix')!
+    expect(fixTask).toMatchObject({ trialRuns: 3, projectTestCommand: 'node --test' })
+    const t = trying.transcript
+    const [first, second, third] = [t.slice(0, t.indexOf('first try exited')), t.slice(t.indexOf('first try exited'), t.indexOf('second try exited')), t.slice(t.indexOf('second try exited'))]
+    // The first try: the check fails, with the output that says why.
+    expect(first).toContain('Trial run 1 of 3'); expect(first).toContain('Check c1 (`node --test test/rumba-c1.test.js`): failed (exit 1)'); expect(first).toContain('HELLO-WORLD')
+    expect(t).toContain('first try exited with 1')
+    // The second: the check passes, and a test of the project still asserts the old behaviour.
+    expect(second).toContain('Trial run 2 of 3'); expect(second).toContain('Check c1 (`node --test test/rumba-c1.test.js`): passed')
+    expect(second).toContain('Project tests (`node --test`): failed (exit 1)'); expect(second).toContain('Rumba-Rocks')
+    expect(t).toContain('second try exited with 1')
+    // The third: everything passes, before the change is handed over.
+    expect(third).toContain('Trial run 3 of 3'); expect(third).toContain("Every check passed, and the project's tests passed"); expect(t).toContain('third try exited with 0')
+
+    // Rumba's own verification then passes at the first attempt, and is what the ticket records.
+    const s = tracker.states.get('1')!
+    expect(s.fixAttempts).toBe(0); expect(s.attempts?.map((a) => a.outcome)).toEqual(['verified'])
+    expect(s.after).toEqual([expect.objectContaining({ criterionId: 'c1', passed: true })])
+    // One fix commit, holding the last state of the working copy; the trial runs left nothing on the branch.
+    expect((await git(repoRoot, 'log', '--format=%s', 'main..rumba/demo/1')).split('\n')).toEqual([expect.stringMatching(/^fix: /), expect.stringMatching(/^test: /)])
+    expect(await git(repoRoot, 'show', 'rumba/demo/1:src/slug.js')).toContain('.toLowerCase()')
+    expect(await git(repoRoot, 'show', 'rumba/demo/1:test/titles.test.js')).toContain("'rumba-rocks'")
+    // Each copy was made while the agent's container was held still, and it runs again after.
+    expect(pausedDuringCopy).toHaveLength(3); for (const name of pausedDuringCopy) expect(name).toMatch(/^rumba-[0-9a-f-]{36}$/)
+    expect((await execa('docker', ['ps', '-a', '--filter', `name=${pausedDuringCopy[0]}`, '--format', '{{.Names}}'], { stdin: 'ignore' })).stdout.trim()).toBe('')
+    // The environment check, the before-run, three trial runs and the after-run: six
+    // environments, one after another, each on a checkout of its own that is not the agent's.
+    expect(envWorkdirs.size).toBe(6); expect(projects.size).toBe(6)
+    for (const w of envWorkdirs) expect(trying.workdirs.has(w)).toBe(false)
+    for (const d of hostDirs) { expect(trying.workdirs.has(d)).toBe(false); expect(envWorkdirs.has(d)).toBe(false) }
+  }, 600_000)
 
   it.skipIf(!dockerAvailable)('never lets a commit under test change what runs on the host', async () => {
     // A person's project: `up` goes through a script, and the compose file includes another file.

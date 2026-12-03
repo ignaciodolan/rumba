@@ -1,4 +1,5 @@
 import type { Check, Criterion, Feedback, Kind, LinkedDocument, Move, ProjectTestsResult, Ticket } from '../core/types.js'
+import type { Trial } from './trial.js'
 
 export type AgentTaskKind = 'triage' | 'draft-criteria' | 'write-checks' | 'fix' | 'relocate-checks' | 'revise' | 'distill-lesson'
 
@@ -28,6 +29,10 @@ export interface AgentTask {
   feedback?: Feedback[]
   /** Revise tasks: the change so far, as a diff against the base. */
   diff?: string
+  /** Fix and revise tasks: how many trial runs the agent may ask for in this call. Unset: none. */
+  trialRuns?: number
+  /** Fix and revise tasks: the command of the project's own tests, which a trial run runs after the checks. */
+  projectTestCommand?: string
 }
 
 export type AgentResult = AgentResultBody & {
@@ -78,7 +83,11 @@ export type AgentResultBody =
   }
 
 export interface Agent {
-  run(task: AgentTask, workdir: string): Promise<AgentResult>
+  /**
+   * `trial`: given with a task that sets `trialRuns`. The agent may call it while it works, to
+   * see how its change does in the project's environment before it finishes.
+   */
+  run(task: AgentTask, workdir: string, trial?: Trial): Promise<AgentResult>
 }
 
 export class AgentError extends Error {}

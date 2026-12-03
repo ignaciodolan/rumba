@@ -93,6 +93,60 @@ describe('buildPrompt', () => {
     expect(p).toContain('These files are locked. You must not change, move or delete them:\n- tests/rumba/c1.test.ts\n- tests/rumba/helper.ts')
     expect(buildPrompt({ kind: 'fix', ticket: makeTicket(), context: '', environmentKind: 'docker' })).not.toContain('locked')
   })
+  describe('existing tests of the project', () => {
+    const base = { ticket: makeTicket(), context: '', environmentKind: 'docker' as const, criteria: [], checks: [], lockedFiles: ['tests/rumba/c1.test.ts'] }
+
+    it('tells the fixer and the reviser to update tests that assert the old behaviour, never the checks', () => {
+      for (const kind of ['fix', 'revise'] as const) {
+        const p = buildPrompt({ ...base, kind, feedback: [] })
+        expect(p).toMatch(/When the ticket intentionally changes behaviour, update the project's existing tests that assert the old behaviour/)
+        expect(p).toMatch(/Do not delete or skip them/); expect(p).toMatch(/Rumba's check files are the exception/)
+      }
+    })
+
+    it('says nothing of it to the other tasks', () => {
+      for (const kind of ['triage', 'write-checks', 'relocate-checks'] as const) {
+        expect(buildPrompt({ ...base, kind })).not.toContain('assert the old behaviour')
+      }
+    })
+  })
+
+  describe('trial runs', () => {
+    const base = { ticket: makeTicket(), context: '', environmentKind: 'docker' as const, criteria: [], checks: [], execPrefix: 'docker compose exec -T app' }
+
+    it('tells the fixer and the reviser how to ask for one, how many there are and that it is only advice', () => {
+      for (const kind of ['fix', 'revise'] as const) {
+        const p = buildPrompt({ ...base, kind, feedback: [], trialRuns: 3, projectTestCommand: 'npm test' })
+        expect(p).toContain('`rumba-try`'); expect(p).toContain('You have 3 trial runs in this call')
+        expect(p).toContain("every check and the project's tests (`npm test`)"); expect(p).toContain('against your working copy as it is at that moment')
+        expect(p).toMatch(/run `rumba-try` again: it picks up the same run/); expect(p).toMatch(/advice to you.*only that decides/)
+        expect(p).toContain('counts toward the time the ticket has')
+        // What still holds about the sandbox is still said.
+        expect(p).toContain("Your sandbox is not the project's environment"); expect(p).toContain('Tools you install in this sandbox are not in that container')
+        expect(p).not.toContain('You cannot run the checks there yourself. Tools')
+      }
+    })
+
+    it('names only the checks when the rumba has no project tests, and counts one run as one', () => {
+      const p = buildPrompt({ ...base, kind: 'fix', trialRuns: 1 })
+      expect(p).toContain('Rumba then runs every check in'); expect(p).not.toContain("the project's tests (`"); expect(p).toContain('You have 1 trial run in this call')
+    })
+
+    it('says nothing of trial runs when the task has none, and keeps the prompt as it was', () => {
+      const p = buildPrompt({ ...base, kind: 'fix' })
+      expect(p).not.toContain('rumba-try'); expect(p).not.toContain('trial run')
+      expect(p).toContain("- You cannot run the checks there yourself. Tools you install in this sandbox are not in that container; a check may only use what the project's container has.")
+    })
+
+    it('says nothing of trial runs to a task that cannot use them', () => {
+      for (const kind of ['write-checks', 'relocate-checks'] as const) {
+        expect(buildPrompt({ ...base, kind, trialRuns: 3 })).not.toContain('rumba-try')
+      }
+      // Without a container to run commands in, there is nothing to try in.
+      expect(buildPrompt({ ...base, kind: 'fix', trialRuns: 3, execPrefix: undefined, environmentKind: 'vercel-preview' })).not.toContain('rumba-try')
+    })
+  })
+
   it('tells triage where criteria come from and never to pass its own wording off as written', () => {
     const p = buildPrompt({ kind: 'triage', ticket: makeTicket(), context: '', environmentKind: 'docker' })
     expect(p).toContain('For a bug, derive exactly one criterion from the report and set "criteriaSource" to "derived".')

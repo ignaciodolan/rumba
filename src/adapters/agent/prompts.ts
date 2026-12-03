@@ -1,5 +1,6 @@
 import type { Feedback, LinkedDocument } from '../../core/types.js'
 import { AgentError, type AgentTask, type AgentTaskKind } from '../../ports/agent.js'
+import { TRIAL_COMMAND } from '../../ports/trial.js'
 
 export const MAX_TICKET_BODY = 20000
 export const RESULT_PATH = '.rumba-out/result.json'
@@ -205,12 +206,23 @@ function relocateRules(task: AgentTask): string {
   ].join('\n')
 }
 
-function whereChecksRun(execPrefix: string): string {
+function whereChecksRun(execPrefix: string, task: AgentTask): string {
+  const notThere = "Tools you install in this sandbox are not in that container; a check may only use what the project's container has."
+  const trials = task.kind === 'fix' || task.kind === 'revise' ? task.trialRuns ?? 0 : 0
+  const what = task.projectTestCommand === undefined ? 'every check' : `every check and the project's tests (\`${task.projectTestCommand}\`)`
   return [
     "- Your sandbox is not the project's environment. Its Node version, services, installed packages and memory differ, so a check or a test you run here can pass or fail differently there. Rumba runs every check, and the project's tests, in the project's environment after you finish, and runs a failing one a second time before it counts.",
     `- Rumba runs each check inside the project's container, not in this sandbox, as: ${execPrefix} sh -c '<command>'`,
     "- The command runs in that container's working directory, which the project's compose file sets, against the code under test.",
-    '- You cannot run the checks there yourself. Tools you install in this sandbox are not in that container; a check may only use what the project\'s container has.',
+    ...(trials === 0
+      ? [`- You cannot run the checks there yourself. ${notThere}`]
+      : [
+        `- You cannot run the checks there yourself, but Rumba runs them for you while you work: run \`${TRIAL_COMMAND}\` in your shell, with no arguments. Rumba then runs ${what} in the project's environment, against your working copy as it is at that moment, and prints what they printed. It exits with 0 when everything passed, 1 when something failed and 2 when the run could not be carried out.`,
+        `- Do a trial run before you finish, so that you do not hand over a change you never saw run. You have ${trials} trial run${trials === 1 ? '' : 's'} in this call. Each one brings the project's environment up and takes it down again, which can take minutes and counts toward the time the ticket has, so change the code first and then try it.`,
+        `- Give \`${TRIAL_COMMAND}\` a long timeout if your shell has one, such as 10 minutes. If the command is stopped before it prints a result, run \`${TRIAL_COMMAND}\` again: it picks up the same run and does not start another.`,
+        '- A trial run is advice to you. Rumba verifies the change itself after you finish, and only that decides.',
+        `- ${notThere}`,
+      ]),
   ].join('\n')
 }
 
@@ -231,6 +243,7 @@ function fixRules(task: AgentTask): string {
     task.kind === 'revise'
       ? '- Do not edit the check files, and do not change what the checks test, unless a reviewer says a check or criterion is wrong. Then change only that check, and declare it in "checkChanges" with the reason and the number of the feedback item that asked for it; that item must name the check\'s file or its criterion.'
       : '- Do not edit the check files, and do not change what the checks test.',
+    "- When the ticket intentionally changes behaviour, update the project's existing tests that assert the old behaviour so that they assert the new one. Do not delete or skip them, and do not leave them failing. Rumba's check files are the exception: what is said above about them holds.",
     ...situation(task),
   ]
   const locked = task.lockedFiles ?? []
@@ -316,7 +329,7 @@ export function buildPrompt(task: AgentTask): string {
   if (task.kind === 'write-checks') rest.push(`# How to write the checks\n${checkRules(task)}`)
   if (task.kind === 'fix' || task.kind === 'revise') rest.push(`# How to fix\n${fixRules(task)}`)
   if (task.kind === 'relocate-checks') rest.push(`# How to move the checks\n${relocateRules(task)}`)
-  if ((task.kind === 'write-checks' || task.kind === 'fix' || task.kind === 'revise' || task.kind === 'relocate-checks') && task.execPrefix !== undefined) rest.push(`# Where the checks run\n${whereChecksRun(task.execPrefix)}`)
+  if ((task.kind === 'write-checks' || task.kind === 'fix' || task.kind === 'revise' || task.kind === 'relocate-checks') && task.execPrefix !== undefined) rest.push(`# Where the checks run\n${whereChecksRun(task.execPrefix, task)}`)
   const feedback = hasFeedback ? task.feedback ?? [] : []
   const fullDiff = cut(task.diff ?? '', MAX_DIFF, `[diff cut at ${MAX_DIFF} characters]`)
 

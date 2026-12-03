@@ -44,6 +44,8 @@ environment:
 
 # verify:
 #   test: npm test          # optional: the project's own tests, run on the default branch first and against the change
+#   trial_runs: 3           # optional, docker only: lets the agent ask Rumba, up to this many times in one fix or
+#                           # revise call, to run the checks and the tests against its working copy before it finishes
 
 # sandbox:
 #   node: 22                # optional: the Node major version of the agent's container (20 or later)

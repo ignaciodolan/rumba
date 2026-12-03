@@ -1,3 +1,6 @@
+import { existsSync } from 'node:fs'
+import { readFile, writeFile } from 'node:fs/promises'
+import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { DockerSandbox, type DockerRunner, SANDBOX_IMAGE, dockerArgs, dockerRunner } from '../../../src/adapters/sandbox/docker.js'
 
@@ -36,6 +39,12 @@ describe('dockerArgs', () => {
   it('adds the hardening flags when asked', () => {
     expect(dockerArgs({ workdir: '/w', command: ['true'], env: {}, image: 'img', harden: true }))
       .toEqual(['run', '--rm', '--cap-drop=ALL', '--security-opt=no-new-privileges', '-v', '/w:/work', '-w', '/work', 'img', 'true'])
+  })
+
+  it('adds more folders of the host after the working copy, read-only when asked', () => {
+    const mounts = [{ source: '/tmp/a/ask', target: '/rumba/ask' }, { source: '/tmp/a/answers', target: '/rumba/answers', readOnly: true }]
+    expect(dockerArgs({ workdir: '/w', command: ['true'], env: {}, image: 'img', mounts }))
+      .toEqual(['run', '--rm', '-v', '/w:/work', '-v', '/tmp/a/ask:/rumba/ask', '-v', '/tmp/a/answers:/rumba/answers:ro', '-w', '/work', 'img', 'true'])
   })
 
   it('names the local sandbox image', () => {
@@ -141,5 +150,145 @@ describe('dockerRunner', () => {
   it('passes env values to the client process', async () => {
     const result = await dockerRunner('sh')(['-c', 'printf %s "$RUMBA_TEST_VALUE"'], { env: { RUMBA_TEST_VALUE: 'from-env' } })
     expect(result).toEqual({ exitCode: 0, output: 'from-env' })
+  })
+})
+
+describe('DockerSandbox trial runs', () => {
+  const ok = { exitCode: 0, output: '' }
+  /** The host folder mounted at `target` in a `docker run`. */
+  function mounted(args: string[], target: string): string {
+    const spec = args.filter((a, i) => args[i - 1] === '-v').find((a) => a.split(':')[1] === target)
+    if (spec === undefined) throw new Error(`nothing is mounted at ${target}`)
+    return spec.split(':')[0]!
+  }
+  /** What the command in the container does: asks for a trial run and waits for the answer. */
+  async function askAndWait(args: string[], n = 1): Promise<string> {
+    await writeFile(path.join(mounted(args, '/rumba/ask'), `${n}.ask`), '')
+    const code = path.join(mounted(args, '/rumba/answers'), `${n}.code`)
+    while (!existsSync(code)) await new Promise((r) => setTimeout(r, 5))
+    return readFile(path.join(mounted(args, '/rumba/answers'), `${n}.out`), 'utf8')
+  }
+
+  it('mounts nothing more, and never pauses, when no trial is given', async () => {
+    const calls: RunnerCall[] = []
+    await new DockerSandbox({ image: 'img', runner: recordingRunner(calls, async () => ok) }).run({ workdir: '/w', command: ['true'], env: {}, timeoutMs: 1000 })
+    expect(calls.map((c) => c.args[0])).toEqual(['run'])
+    expect(calls[0]!.args.filter((a, i) => calls[0]!.args[i - 1] === '-v')).toEqual(['/w:/work'])
+  })
+
+  it('answers the command with the trial, and holds the container still only while the trial asks for it', async () => {
+    const calls: RunnerCall[] = []
+    const seen: string[] = []
+    const runner = recordingRunner(calls, async (args) => {
+      if (args[0] !== 'run') { seen.push(args.join(' ')); return ok }
+      return { exitCode: 0, output: await askAndWait(args) }
+    })
+    const sandbox = new DockerSandbox({ image: 'img', runner, trialPollMs: 5 })
+    const result = await sandbox.run({
+      workdir: '/w', command: ['agent'], env: { KEY: 'k' }, timeoutMs: 5000,
+      trial: async (still) => {
+        seen.push('trial starts')
+        await still(async () => { seen.push('copying the working copy') })
+        seen.push('environment runs')
+        return { exitCode: 1, output: 'Check c1: failed' }
+      },
+    })
+    expect(result).toEqual({ exitCode: 0, output: 'Check c1: failed\n' })
+    const run = calls[0]!.args
+    const name = valueAfter(run, '--name')
+    expect(seen).toEqual(['trial starts', `pause ${name}`, 'copying the working copy', `unpause ${name}`, 'environment runs'])
+    expect(run.filter((a, i) => run[i - 1] === '-v').map((v) => v.split(':').slice(1).join(':'))).toEqual(['/work', '/rumba/ask', '/rumba/answers:ro', '/usr/local/bin/rumba-try:ro'])
+    // Nothing of the trial reaches the container but those folders: no variable, no other flag.
+    expect(run.filter((a, i) => run[i - 1] === '-e')).toEqual(['KEY'])
+    expect(existsSync(mounted(run, '/rumba/ask'))).toBe(false)
+  })
+
+  it('does not copy the working copy when the container cannot be paused', async () => {
+    const calls: RunnerCall[] = []
+    let copied = false
+    let reason = ''
+    const runner = recordingRunner(calls, async (args) => {
+      if (args[0] === 'pause') return { exitCode: 1, output: 'Error response from daemon: container is not running' }
+      if (args[0] !== 'run') return ok
+      await askAndWait(args)
+      return ok
+    })
+    await new DockerSandbox({ image: 'img', runner, trialPollMs: 5 }).run({
+      workdir: '/w', command: ['agent'], env: {}, timeoutMs: 5000,
+      trial: async (still) => {
+        await still(async () => { copied = true }).catch((e: Error) => { reason = e.message })
+        return { exitCode: 2, output: reason }
+      },
+    })
+    expect(copied).toBe(false); expect(reason).toMatch(/could not be held still.*container is not running/s)
+    expect(calls.map((c) => c.args[0])).toEqual(['run', 'pause'])
+  })
+
+  it('lets the container run again when the copy fails', async () => {
+    const calls: RunnerCall[] = []
+    const runner = recordingRunner(calls, async (args) => {
+      if (args[0] !== 'run') return ok
+      await askAndWait(args)
+      return ok
+    })
+    await new DockerSandbox({ image: 'img', runner, trialPollMs: 5 }).run({
+      workdir: '/w', command: ['agent'], env: {}, timeoutMs: 5000,
+      trial: async (still) => {
+        await still(async () => { throw new Error('refused') }).catch(() => undefined)
+        return { exitCode: 2, output: '' }
+      },
+    })
+    expect(calls.map((c) => c.args[0])).toEqual(['run', 'pause', 'unpause'])
+  })
+
+  it('returns only once a trial that is still running has ended, when the command ends first', async () => {
+    const calls: RunnerCall[] = []
+    let started: () => void = () => {}
+    const trialStarted = new Promise<void>((r) => { started = r })
+    let release: () => void = () => {}
+    let ended = false
+    const runner = recordingRunner(calls, async (args) => {
+      if (args[0] !== 'run') return ok
+      await writeFile(path.join(mounted(args, '/rumba/ask'), '1.ask'), '')
+      await trialStarted
+      return { exitCode: 0, output: 'the agent did not wait' }
+    })
+    let returned = false
+    const running = new DockerSandbox({ image: 'img', runner, trialPollMs: 5 }).run({
+      workdir: '/w', command: ['agent'], env: {}, timeoutMs: 5000,
+      trial: async () => { started(); await new Promise<void>((r) => { release = r }); ended = true; return { exitCode: 0, output: '' } },
+    }).then((r) => { returned = true; return r })
+    await trialStarted
+    await new Promise((r) => setTimeout(r, 40))
+    expect(returned).toBe(false)
+    release()
+    expect(await running).toEqual({ exitCode: 0, output: 'the agent did not wait' }); expect(ended).toBe(true)
+  })
+
+  it('on timeout, lets a copy in progress end before it kills the container, then waits for the trial', async () => {
+    const calls: RunnerCall[] = []
+    const order: string[] = []
+    let finishRun: (r: { exitCode: number; output: string }) => void = () => {}
+    const runner = recordingRunner(calls, async (args) => {
+      if (args[0] === 'run') {
+        await writeFile(path.join(mounted(args, '/rumba/ask'), '1.ask'), '')
+        return new Promise((resolve) => { finishRun = resolve })
+      }
+      order.push(args[0]!)
+      if (args[0] === 'kill') finishRun({ exitCode: 137, output: 'killed' })
+      return ok
+    })
+    const result = await new DockerSandbox({ image: 'img', runner, trialPollMs: 5 }).run({
+      workdir: '/w', command: ['agent'], env: {}, timeoutMs: 60,
+      trial: async (still) => {
+        await still(async () => { order.push('copy starts'); await new Promise((r) => setTimeout(r, 150)); order.push('copy ends') })
+        // The environment of the trial run is still up here.
+        await new Promise((r) => setTimeout(r, 60))
+        order.push('trial ends')
+        return { exitCode: 0, output: '' }
+      },
+    })
+    expect(result).toEqual({ exitCode: 124, output: 'killed' })
+    expect(order).toEqual(['pause', 'copy starts', 'copy ends', 'unpause', 'kill', 'trial ends'])
   })
 })

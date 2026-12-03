@@ -8,6 +8,7 @@ import { checkOutputMax, cleanOutput } from '../redact.js'
 import { transition } from '../states.js'
 import type { AttemptRecord, CheckResult, ProjectTestsResult, Ticket, TicketState } from '../types.js'
 import { cleanupQuietly, downQuietly } from './teardown.js'
+import { trialRuns } from './trial.js'
 
 export type Failure = { criterionId: string; output: string }
 
@@ -218,10 +219,14 @@ async function fixOnce(
 ): Promise<({ sha: string } | { failures: Failure[] } | { noChange: string }) & { summary: string; tip: string }> {
   const { workdir } = await deps.workspace.prepare(state.branch!, { fresh: false })
   try {
+    // When the rumba allows trial runs, the agent can see how its change does before it finishes.
+    const trials = trialRuns(deps, rumba, workdir, {
+      branch: state.branch!, checks: state.checks, lock: { files: checkFiles, hashes: state.checkHashes }, since: state.checksSha!,
+    })
     const result = await deps.agent.run({
       kind: 'fix', ticket, context: rumba.context, environmentKind: rumba.environment.kind, timeoutMs: timeLeft(deps), ...execPrefixOf(rumba),
-      criteria: state.criteria, checks: state.checks, failures, lockedFiles: checkFiles, attempt, ...situation,
-    }, workdir)
+      criteria: state.criteria, checks: state.checks, failures, lockedFiles: checkFiles, attempt, ...situation, ...trials.task,
+    }, workdir, trials.trial)
     if (result.kind !== 'fix') throw new Error(`Agent returned ${result.kind} for a fix task`)
 
     const sha = await deps.workspace.commit(workdir, `fix: ${inertTitle(ticket.title)} (${ticket.ref})`)
