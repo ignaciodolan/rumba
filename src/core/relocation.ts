@@ -16,6 +16,7 @@ import type { Check, Move } from './types.js'
  *   indentation relative to each other. A file it merged into keeps its own lines, in order,
  *   with their indentation.
  * Nothing may be added. The command must be the verified one with only the file paths
+ * (written from the repository root, or from the directory a leading `cd <dir> &&` enters)
  * changed, and the check's files must be exactly its new places, which must be test files.
  *
  * This says nothing about what the code under test does. Rumba also runs every relocated
@@ -111,10 +112,7 @@ export function judgeRelocation(i: RelocationInput): string | null {
     if (JSON.stringify([...new Set(check.files)].sort()) !== JSON.stringify(places)) {
       return `The relocated check for ${code(check.criterionId)} must list exactly its new files, ${list(places)}, not ${list(check.files)}.`
     }
-    // Longest paths first, so that one path inside another is never half replaced.
-    // Each path only where it stands whole, so a kept `x.test.tsx.snap` is not taken for a moved `x.test.tsx`.
-    const command = [...mine].sort((a, b) => b.from.length - a.from.length)
-      .reduce((c, m) => c.replace(new RegExp(`(?<![\\w.\\-/])${m.from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w.\\-/])`, 'g'), () => m.to), original.command)
+    const command = movedCommand(original.command, mine)
     if (check.command !== command) {
       return `The relocated command for ${code(check.criterionId)} must be the verified one with only the file paths changed, ${code(command)}, not ${code(check.command)}.`
     }
@@ -126,12 +124,63 @@ export function judgeRelocation(i: RelocationInput): string | null {
     const original = i.original.find((c) => c.files.includes(move.from))!
     const text = i.before[move.from] ?? ''
     // A command that picks tests by title would run fewer of them once a title changed.
-    const bare = original.files.reduce((c, f) => c.split(f).join(' '), original.command)
+    const bare = original.files.flatMap((f) => pathForms(original.command, f)).sort((a, b) => b.length - a.length)
+      .reduce((c, f) => c.split(f).join(' '), original.command)
     const keepTitles = NAME_FILTER.test(bare) || titlesIn(move.from, text).some((t) => t.length > 0 && bare.includes(t))
     const reason = sameFile(move.to, i.before[move.to] ?? null, i.after[move.to]!, [{ file: move.from, text }], keepTitles, renames)
     if (reason !== null) return reason
   }
   return null
+}
+
+const CD = /^\s*cd\s+(?:'([^'\s]+)'|"([^"\s$`\\]+)"|([^\s;&|<>'"`$\\]+))\s*&&/
+
+/**
+ * The directory a command runs in, relative to the repository root: the one its leading
+ * `cd <dir> &&` steps lead to, each relative to the last. Undefined when it runs at the root,
+ * or when a step leaves the repository or names a directory that is not a plain path.
+ */
+function commandDir(command: string): string | undefined {
+  let dir = '.'
+  let rest = command
+  for (let m = CD.exec(rest); m !== null; m = CD.exec(rest)) {
+    const to = m[1] ?? m[2] ?? m[3]!
+    // An absolute or home path says nothing about where it is in the repository.
+    if (to.startsWith('/') || to.startsWith('~')) return undefined
+    dir = path.posix.normalize(path.posix.join(dir, to)).replace(/\/$/, '')
+    rest = rest.slice(m[0].length)
+  }
+  if (dir === '.' || !PLAIN_PATH.test(dir) || dir.split('/').some((part) => part === '..' || part.startsWith('-'))) return undefined
+  return dir
+}
+
+/**
+ * The ways a command may name a repository file: as written from the root, and, when the
+ * command first changes into a directory, as written from there.
+ */
+function pathForms(command: string, file: string): string[] {
+  const dir = commandDir(command)
+  return dir === undefined ? [file] : [file, path.posix.relative(dir, file)]
+}
+
+/**
+ * The verified command with each moved file replaced by its new place, written the same way:
+ * from the repository root, or from the directory the command changes into. Nothing else
+ * changes, so a command that differs from this one in any other way is refused.
+ */
+function movedCommand(command: string, moves: Move[]): string {
+  const dir = commandDir(command)
+  const swaps = new Map<string, string>()
+  for (const m of moves) swaps.set(m.from, m.to)
+  // Where one file's root path reads as another's path from the directory, the shell takes it
+  // from the directory, and so does this.
+  if (dir !== undefined) for (const m of moves) swaps.set(path.posix.relative(dir, m.from), path.posix.relative(dir, m.to))
+  if (swaps.size === 0) return command
+  // One pass, longest paths first, so that one path inside another is never half replaced and
+  // a new place is never replaced again. Each path only where it stands whole, so a kept
+  // `x.test.tsx.snap` is not taken for a moved `x.test.tsx`; a leading `./` stays as written.
+  const alternatives = [...swaps.keys()].sort((a, b) => b.length - a.length).map((f) => f.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  return command.replace(new RegExp(`(?<![\\w.\\-/])(\\./)?(${alternatives.join('|')})(?![\\w.\\-/])`, 'g'), (_, dot: string | undefined, f: string) => `${dot ?? ''}${swaps.get(f)!}`)
 }
 
 /**
