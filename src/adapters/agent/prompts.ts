@@ -201,7 +201,7 @@ function relocateRules(task: AgentTask): string {
     '- Each check goes into its own file: a new test file named for what it tests, or the end of an existing test file, after everything already there, as one block. Merge into an existing file only when its top level holds nothing but tests, it has no hooks or mocks (beforeEach, vi.mock, fixtures and the like), imports nothing below its top, does not define a name the check imports, and is not a file the change for this ticket edited. Otherwise make a new file next to it.',
     '- Keep the lines already in a file exactly as they are, apart from merging imports. Do not add any other line, not even a comment, and do not change the style of the check.',
     '- Do not change any other file.',
-    '- For each criterion, give the command that runs its check from the new place: the command above, with only the file path changed. List exactly the check\'s new files in "files", and the files that stay.',
+    '- For each criterion, give the command that runs its check from the new place: the command above, with only the file path changed, written the same way as the command above writes it (from the repository root, or from the directory it changes into with cd). List exactly the check\'s new files in "files", and the files that stay.',
     '- Rumba compares the moved lines with the ones it verified, then runs each moved check on the change, where it must pass, and on the base commit, where it must fail. If anything differs, Rumba keeps the checks where they were.',
   ].join('\n')
 }

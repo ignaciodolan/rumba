@@ -406,3 +406,98 @@ describe('judgeRelocation, lines at the top of a check', () => {
     expect(judgeRelocation(input({ before: { [FROM]: `'use strict'\n${ORIGINAL}`, [TO]: EXISTING } }))).toMatch(/use strict/)
   })
 })
+
+describe('judgeRelocation, a command that runs from a subdirectory', () => {
+  // The command cds into the package, and names the check relative to it; moves and files are
+  // relative to the repository root.
+  const SUB_FROM = 'web/src/charts/axis.rumba.test.tsx'
+  const SUB_TO = 'web/src/charts/monthLabels.test.tsx'
+  const verified = 'cd web && npx vitest run src/charts/axis.rumba.test.tsx'
+  function sub(command: string, to = SUB_TO): RelocationInput {
+    return {
+      original: [{ criterionId: 'c1', command: verified, files: [SUB_FROM] }],
+      moves: [{ from: SUB_FROM, to }],
+      relocated: [{ criterionId: 'c1', command, files: [to] }],
+      changed: [SUB_FROM, to],
+      before: { [SUB_FROM]: ORIGINAL },
+      after: { [SUB_FROM]: null, [to]: ORIGINAL },
+      protectedGlobs: [],
+    }
+  }
+
+  it('accepts the moved file named relative to the directory the command runs in', () => {
+    expect(judgeRelocation(sub('cd web && npx vitest run src/charts/monthLabels.test.tsx'))).toBeNull()
+  })
+
+  it('accepts a move out of the directory, named as the command would reach it from there', () => {
+    const to = 'shared/charts/monthLabels.test.tsx'
+    const r = sub('cd web && npx vitest run ../shared/charts/monthLabels.test.tsx', to)
+    r.after[to] = ORIGINAL.replace("'../../src/profile'", "'../../web/src/profile'")
+    expect(judgeRelocation(r)).toBeNull()
+  })
+
+  it('accepts the repository-relative form where the verified command used it', () => {
+    const r = sub(`cd web && npx vitest run --root .. ${SUB_TO}`)
+    r.original = [{ criterionId: 'c1', command: `cd web && npx vitest run --root .. ${SUB_FROM}`, files: [SUB_FROM] }]
+    expect(judgeRelocation(r)).toBeNull()
+  })
+
+  it('accepts several cd steps, each relative to the last', () => {
+    const r = sub('cd web && cd src && npx vitest run charts/monthLabels.test.tsx')
+    r.original = [{ criterionId: 'c1', command: 'cd web && cd src && npx vitest run charts/axis.rumba.test.tsx', files: [SUB_FROM] }]
+    expect(judgeRelocation(r)).toBeNull()
+  })
+
+  it('accepts a quoted directory, and a path written with a leading ./', () => {
+    const quoted = sub(`cd 'web' && npx vitest run src/charts/monthLabels.test.tsx`)
+    quoted.original[0]!.command = `cd 'web' && npx vitest run src/charts/axis.rumba.test.tsx`
+    expect(judgeRelocation(quoted)).toBeNull()
+    const dotted = sub('cd web && npx vitest run ./src/charts/monthLabels.test.tsx')
+    dotted.original[0]!.command = 'cd web && npx vitest run ./src/charts/axis.rumba.test.tsx'
+    expect(judgeRelocation(dotted)).toBeNull()
+  })
+
+  it('takes no directory from an absolute cd, which says nothing about where it is in the repository', () => {
+    const r = sub('cd /workspace/web && npx vitest run src/charts/monthLabels.test.tsx')
+    r.original[0]!.command = 'cd /workspace/web && npx vitest run src/charts/axis.rumba.test.tsx'
+    expect(judgeRelocation(r)).toMatch(/only the file paths changed/)
+  })
+
+  it('lets titles change when only the path to the check holds them, however the path is written', () => {
+    const r = sub('cd web && npx vitest run src/charts/monthLabels.test.tsx')
+    r.before[SUB_FROM] = ORIGINAL.replace("describe('c1'", "describe('charts'")
+    r.after[SUB_TO] = ORIGINAL.replace("describe('c1'", "describe('month labels'")
+    expect(judgeRelocation(r)).toBeNull()
+    // A title the command does pick by stays as written.
+    r.original[0]!.command = 'cd web && npx vitest run src/charts/axis.rumba.test.tsx -t charts'
+    r.relocated[0]!.command = 'cd web && npx vitest run src/charts/monthLabels.test.tsx -t charts'
+    expect(judgeRelocation(r)).not.toBeNull()
+  })
+
+  it('refuses another runner or other flags', () => {
+    for (const command of [
+      'cd web && npx jest src/charts/monthLabels.test.tsx',
+      'cd web && npx vitest run src/charts/monthLabels.test.tsx --passWithNoTests',
+      'cd web && npx vitest run src/charts/monthLabels.test.tsx -t "month"',
+    ]) expect(judgeRelocation(sub(command)), command).toMatch(/only the file paths changed/)
+  })
+
+  it('refuses a file other than the move\'s destination', () => {
+    for (const command of [
+      'cd web && npx vitest run src/charts/other.test.tsx',
+      'cd web && npx vitest run src/charts/axis.rumba.test.tsx',
+      'cd web && npx vitest run web/src/charts/monthLabels.test.tsx',
+      'cd web && npx vitest run src',
+    ]) expect(judgeRelocation(sub(command)), command).toMatch(/only the file paths changed/)
+  })
+
+  it('refuses any other change to the command, the directory included', () => {
+    for (const command of [
+      'cd app && npx vitest run src/charts/monthLabels.test.tsx',
+      'npx vitest run src/charts/monthLabels.test.tsx',
+      'cd web; npx vitest run src/charts/monthLabels.test.tsx',
+      'cd web && npx vitest run src/charts/monthLabels.test.tsx || true',
+      'cd web && cd .. && npx vitest run web/src/charts/monthLabels.test.tsx',
+    ]) expect(judgeRelocation(sub(command)), command).toMatch(/only the file paths changed/)
+  })
+})
