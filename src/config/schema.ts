@@ -48,7 +48,8 @@ export const rumbaFileSchema = z
     environment: z.discriminatedUnion('kind', [dockerEnvironment, vercelEnvironment]),
     /**
      * test: the project's own tests. trial_runs: how many times, in one fix or revise call, the
-     * agent may ask Rumba to run the checks and the tests against its working copy; 0 is none.
+     * agent may ask Rumba to run the checks and the tests against its working copy, and in the
+     * call that writes the checks, the tests alone; 0 is none.
      */
     verify: z.object({ test: z.string().min(1).optional(), trial_runs: z.number().int().min(0).max(MAX_TRIAL_RUNS).default(0) }).default({ trial_runs: 0 }),
     /** relocate: once the change is verified, move Rumba's checks into the project's own tests. */

@@ -167,6 +167,19 @@ function documentsSection(documents: LinkedDocument[]): string {
   return parts.join('\n\n')
 }
 
+/**
+ * What a check file must respect of the project it lands in. Once written, check files are
+ * locked: the agent that fixes the ticket may not touch them, so a check file the project's
+ * formatter or linter rejects, or one that keeps the project's own code from running, makes
+ * every fix fail.
+ */
+export const PROJECT_RULES = [
+  "Write each check file the way the project writes its own code, so that the project's formatter and linter accept it as it is: read their configuration (for example .prettierrc, .editorconfig, an eslint config, ruff or flake8 settings, rustfmt or gofmt) and follow it. Once the checks are written they are locked, and nobody can change them to satisfy a format or lint rule.",
+  "When the project has a formatter, run it on each check file before you finish if you can, with the project's own settings; otherwise write the file exactly as that formatter would.",
+  'Give every value a real type. Never use `any`, as an annotation, a cast or a type argument: use `unknown` and narrow it, or a concrete type. Do not switch a lint rule off with a comment.',
+  "A check runs the project's real code with the real programs that code runs. Never put a stand-in for a program (node, npm, npx, python, sh, git or any other) on PATH, and never put a folder of your own ahead of the real ones on PATH: the code under test would then run the stand-in instead of itself, and the check would test nothing. To see what the code does, call it directly or through a seam it offers.",
+]
+
 function checkRules(task: AgentTask): string {
   const rules = [
     "Prefer the project's existing test framework.",
@@ -176,6 +189,10 @@ function checkRules(task: AgentTask): string {
     "Put all check files together in one new folder, for example tests/rumba/, unless the project's test framework needs them somewhere else.",
     "List every file a check needs, as a path relative to the repository root, in that check's \"files\".",
     'Never commit .rumba-out/.',
+    ...PROJECT_RULES,
+    task.projectTestCommand === undefined
+      ? "The project's own tests run with the check files in place once the ticket is fixed, and must pass then."
+      : `The project's own tests (\`${task.projectTestCommand}\`) run with the check files in place once the ticket is fixed, and must pass then. When they check format or lint, they check the check files too.`,
   ]
   if (task.environmentKind === 'vercel-preview') {
     rules.push(
@@ -208,8 +225,12 @@ function relocateRules(task: AgentTask): string {
 
 function whereChecksRun(execPrefix: string, task: AgentTask): string {
   const notThere = "Tools you install in this sandbox are not in that container; a check may only use what the project's container has."
-  const trials = task.kind === 'fix' || task.kind === 'revise' ? task.trialRuns ?? 0 : 0
-  const what = task.projectTestCommand === undefined ? 'every check' : `every check and the project's tests (\`${task.projectTestCommand}\`)`
+  const writing = task.kind === 'write-checks'
+  // While the checks are written, a trial run has only the project's tests to run: Rumba does not know the checks yet.
+  const trials = task.kind === 'fix' || task.kind === 'revise' || (writing && task.projectTestCommand !== undefined) ? task.trialRuns ?? 0 : 0
+  const what = writing
+    ? `the project's tests (\`${task.projectTestCommand}\`)`
+    : task.projectTestCommand === undefined ? 'every check' : `every check and the project's tests (\`${task.projectTestCommand}\`)`
   return [
     "- Your sandbox is not the project's environment. Its Node version, services, installed packages and memory differ, so a check or a test you run here can pass or fail differently there. Rumba runs every check, and the project's tests, in the project's environment after you finish, and runs a failing one a second time before it counts.",
     `- Rumba runs each check inside the project's container, not in this sandbox, as: ${execPrefix} sh -c '<command>'`,
@@ -217,8 +238,11 @@ function whereChecksRun(execPrefix: string, task: AgentTask): string {
     ...(trials === 0
       ? [`- You cannot run the checks there yourself. ${notThere}`]
       : [
-        `- You cannot run the checks there yourself, but Rumba runs them for you while you work: run \`${TRIAL_COMMAND}\` in your shell, with no arguments. Rumba then runs ${what} in the project's environment, against your working copy as it is at that moment, and prints what they printed. It exits with 0 when everything passed, 1 when something failed and 2 when the run could not be carried out.`,
-        `- Do a trial run before you finish, so that you do not hand over a change you never saw run. You have ${trials} trial run${trials === 1 ? '' : 's'} in this call. Each one brings the project's environment up and takes it down again, which can take minutes and counts toward the time the ticket has, so change the code first and then try it.`,
+        `- You cannot run the checks there yourself, but Rumba runs ${writing ? "the project's tests" : 'them'} for you while you work: run \`${TRIAL_COMMAND}\` in your shell, with no arguments. Rumba then runs ${what} in the project's environment, against your working copy as it is at that moment, and prints what they printed. It exits with 0 when everything passed, 1 when something failed and 2 when the run could not be carried out.`,
+        ...(writing
+          ? ["- Your checks are meant to fail now, and the project's tests may run them, so the tests failing is expected. What a trial run shows you is whether the project's format, lint or type checks reject your check files: fix every complaint about a check file before you finish, because once the checks are written nobody may change them."]
+          : []),
+        `- Do a trial run before you finish, so that you do not hand over ${writing ? 'check files you never saw the project accept' : 'a change you never saw run'}. You have ${trials} trial run${trials === 1 ? '' : 's'} in this call. Each one brings the project's environment up and takes it down again, which can take minutes and counts toward the time the ticket has, so ${writing ? 'write the checks' : 'change the code'} first and then try it.`,
         `- Give \`${TRIAL_COMMAND}\` a long timeout if your shell has one, such as 10 minutes. If the command is stopped before it prints a result, run \`${TRIAL_COMMAND}\` again: it picks up the same run and does not start another.`,
         '- A trial run is advice to you. Rumba verifies the change itself after you finish, and only that decides.',
         `- ${notThere}`,
@@ -241,7 +265,7 @@ function situation(task: AgentTask): string[] {
 function fixRules(task: AgentTask): string {
   const rules = [
     task.kind === 'revise'
-      ? '- Do not edit the check files, and do not change what the checks test, unless a reviewer says a check or criterion is wrong. Then change only that check, and declare it in "checkChanges" with the reason and the number of the feedback item that asked for it; that item must name the check\'s file or its criterion.'
+      ? '- Do not edit the check files, and do not change what the checks test, unless a reviewer says a check or criterion is wrong. Then change only that check, and declare it in "checkChanges" with the reason and the number of the feedback item that asked for it; that item must name the check\'s file or its criterion. A check you change must still pass the project\'s format and lint rules, and must never use `any` or put a stand-in for a program on PATH.'
       : '- Do not edit the check files, and do not change what the checks test.',
     "- When the ticket intentionally changes behaviour, update the project's existing tests that assert the old behaviour so that they assert the new one. Do not delete or skip them, and do not leave them failing. Rumba's check files are the exception: what is said above about them holds.",
     ...situation(task),
