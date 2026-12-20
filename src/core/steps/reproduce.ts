@@ -10,6 +10,7 @@ import { checkOutputMax, cleanOutput } from '../redact.js'
 import { transition } from '../states.js'
 import type { Check, CheckResult, Criterion, Ticket, TicketState } from '../types.js'
 import { cleanupQuietly, downQuietly } from './teardown.js'
+import { trialRuns } from './trial.js'
 
 const NO_CHECK = 'Rumba could not write a check for any criterion.'
 
@@ -105,10 +106,17 @@ async function writeChecks(
 ): Promise<{ baseSha: string; checksSha: string; checks: Check[]; committed: string[] } | null> {
   const { workdir, baseSha } = await deps.workspace.prepare(branch, { fresh: true })
   try {
+    // When the rumba allows trial runs, the agent can see the project's own format, lint and
+    // type rules judge its check files before they are locked: nobody may change them after.
+    const trials = trialRuns(deps, rumba, workdir, {
+      branch, checks: [], lock: { files: [], hashes: {} }, since: baseSha, writingChecks: true,
+    })
     const result = await deps.agent.run({
       kind: 'write-checks', ticket, context: rumba.context, environmentKind: rumba.environment.kind, criteria: checkable,
       timeoutMs: timeLeft(deps), ...execPrefixOf(rumba),
-    }, workdir)
+      // The check files must pass the project's tests once the ticket is fixed, so the agent is told what they are.
+      ...(rumba.verify.test === undefined ? {} : { projectTestCommand: rumba.verify.test }), ...trials.task,
+    }, workdir, trials.trial)
     if (result.kind !== 'write-checks') throw new Error(`Agent returned ${result.kind} for a write-checks task`)
 
     const known = new Set(checkable.map((c) => c.id))

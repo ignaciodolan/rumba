@@ -24,6 +24,12 @@ export interface TrialContext {
   since: string
   /** A review round, where a reviewer may ask for a check to change. */
   revise?: boolean
+  /**
+   * The checks are being written: Rumba does not know them yet and nothing is locked, so a
+   * trial run runs only the project's tests, which show whether the project's own format, lint
+   * and type rules accept the check files before they are locked.
+   */
+  writingChecks?: boolean
 }
 
 type Outcome = { exitCode: number; output: string }
@@ -45,6 +51,8 @@ const MAX_BROKEN = 2
 export function trialRuns(deps: Deps, rumba: RumbaConfig, workdir: string, c: TrialContext): { task: Pick<AgentTask, 'trialRuns' | 'projectTestCommand'>; trial?: Trial } {
   const max = rumba.verify.trialRuns ?? 0
   if (max <= 0 || rumba.environment.kind !== 'docker') return { task: {} }
+  // With no checks known yet, a run without the project's tests would run nothing.
+  if (c.writingChecks === true && rumba.verify.test === undefined) return { task: {} }
   let used = 0
   /** Runs that could not be carried out. They are not counted as used, but only MAX_BROKEN are tried. */
   let broken = 0
@@ -84,7 +92,7 @@ async function run(deps: Deps, rumba: RumbaConfig, workdir: string, c: TrialCont
     if (guard.refused.length > 0) {
       return { exitCode: 1, output: [`${title}: Rumba ran nothing, because it rejects a change like the one in your working copy before it runs anything.`, ...guard.refused, ADVICE].join('\n\n') }
     }
-    const handle = await deps.environment.up({ branch: c.branch, sha, role: 'after', timeoutMs: timeLeft(deps) }, checkout)
+    const handle = await deps.environment.up({ branch: c.branch, sha, role: c.writingChecks === true ? 'before' : 'after', timeoutMs: timeLeft(deps) }, checkout)
     try {
       return await report(deps, rumba, c, handle, title, guard.notes)
     } finally {
@@ -117,7 +125,8 @@ async function guards(deps: Deps, rumba: RumbaConfig, checkout: string, c: Trial
 }
 
 async function report(deps: Deps, rumba: RumbaConfig, c: TrialContext, handle: EnvHandle, title: string, notes: string[]): Promise<Outcome> {
-  const parts = [`${title}: Rumba ran the checks${rumba.verify.test === undefined ? '' : " and the project's tests"} in the project's environment, against your working copy as it was when you asked.`]
+  const whatRan = c.writingChecks === true ? "the project's tests" : `the checks${rumba.verify.test === undefined ? '' : " and the project's tests"}`
+  const parts = [`${title}: Rumba ran ${whatRan} in the project's environment, against your working copy as it was when you asked.`]
   const machine = (what: string, why: string, output: string): Outcome => ({
     exitCode: 2,
     output: [...parts, `${what} died of the machine, not your change (${why}), so this run says nothing about your change.${output === '' ? '' : `\n${output}`}`, ADVICE].join('\n\n'),
@@ -158,6 +167,10 @@ async function report(deps: Deps, rumba: RumbaConfig, c: TrialContext, handle: E
 
   parts.push(...notes)
   const count = (r: Result): number => checks.filter((x) => x === r).length
+  if (c.writingChecks === true) {
+    parts.push(`Result: the project's tests ${tests === 'none' ? 'did not run' : tests}. Your checks are meant to fail on this code, so a failure of their own is expected; look above for any complaint of the project's format, lint or type checks about a check file, and fix it. ${ADVICE}`)
+    return { exitCode: tests === 'failed' ? 1 : tests === 'passed' ? 0 : 2, output: parts.join('\n\n') }
+  }
   const ofChecks = count('failed') > 0 ? `${count('failed')} of ${checks.length} checks failed`
     : count('not run') > 0 ? `${count('not run')} of ${checks.length} checks could not run`
       : 'Every check passed'

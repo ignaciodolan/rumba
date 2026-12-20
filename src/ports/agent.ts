@@ -29,9 +29,12 @@ export interface AgentTask {
   feedback?: Feedback[]
   /** Revise tasks: the change so far, as a diff against the base. */
   diff?: string
-  /** Fix and revise tasks: how many trial runs the agent may ask for in this call. Unset: none. */
+  /** Fix, revise and write-checks tasks: how many trial runs the agent may ask for in this call. Unset: none. */
   trialRuns?: number
-  /** Fix and revise tasks: the command of the project's own tests, which a trial run runs after the checks. */
+  /**
+   * The command of the project's own tests. Fix and revise tasks: given with trial runs, which run
+   * it after the checks. Write-checks tasks: always given when set, since the check files must pass it.
+   */
   projectTestCommand?: string
 }
 
