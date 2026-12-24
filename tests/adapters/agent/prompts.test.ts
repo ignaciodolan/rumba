@@ -36,7 +36,7 @@ describe('buildPrompt', () => {
 
   it('tells checks where their files live and that .rumba-out is never committed', () => {
     const p = buildPrompt({ kind: 'write-checks', ticket: makeTicket(), context: '', environmentKind: 'docker', criteria: [] })
-    expect(p).toContain('tests/rumba/'); expect(p).toContain('files'); expect(p).toContain('Never commit .rumba-out/')
+    expect(p).toContain('one new folder'); expect(p).toContain('files'); expect(p).toContain('Never commit .rumba-out/')
   })
 
   it('includes the ticket title, body, criteria and documents', () => {

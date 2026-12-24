@@ -16,6 +16,15 @@ export function protectedViolations(changed: string[], protectedGlobs: string[])
   return changed.filter((f) => matchers.some((m) => m(f)))
 }
 
+/** At most this many files are named in a refusal. */
+const MAX_NAMED = 20
+
+/** Why checks that changed files of the base commit are refused. */
+export function overwrittenReason(files: string[]): string {
+  const more = files.length > MAX_NAMED ? `, and ${files.length - MAX_NAMED} more` : ''
+  return `The checks changed, replaced or deleted files that were already in the repository: ${files.slice(0, MAX_NAMED).join(', ')}${more}.`
+}
+
 /** Check files whose hash differs from the recorded one, or that are gone. */
 export function changedChecks(before: Record<string, string>, after: Record<string, string>): string[] {
   return Object.keys(before).filter((file) => after[file] !== before[file])

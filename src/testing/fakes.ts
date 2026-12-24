@@ -378,6 +378,10 @@ export class FakeWorkspace implements Workspace {
     return this.files[sha]?.[file] ?? null
   }
 
+  async existingAt(_workdir: string, sha: string, files: string[]): Promise<string[]> {
+    return files.filter((f) => this.files[sha]?.[f] !== undefined)
+  }
+
   async checkoutFiles(workdir: string, sha: string, files: string[]): Promise<void> {
     this.log.push(`checkout ${workdir} ${sha} ${files.join(' ')}`)
   }

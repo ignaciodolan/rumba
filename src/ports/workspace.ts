@@ -47,6 +47,11 @@ export interface Workspace {
    * workdir. Null when the commit has no regular file at that path (none, a link, a folder).
    */
   readFileAt(workdir: string, sha: string, file: string): Promise<string | null>
+  /**
+   * Which of `files` commit `sha` has, whatever each is there (a file of any kind or size, a
+   * link, a folder), read from the repository's objects, never from the workdir.
+   */
+  existingAt(workdir: string, sha: string, files: string[]): Promise<string[]>
   /** Sets `files` in the workdir and its index to their content at `sha`; a file `sha` does not have is deleted. */
   checkoutFiles(workdir: string, sha: string, files: string[]): Promise<void>
   /** Never throws: a workdir that cannot be removed is left behind, and its branch is freed. */
