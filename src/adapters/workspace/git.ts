@@ -428,6 +428,12 @@ export class GitWorkspace implements Workspace {
     return text
   }
 
+  async existingAt(_workdir: string, sha: string, files: string[]): Promise<string[]> {
+    const existing: string[] = []
+    for (const file of files) if ((await this.entryAt(sha, file)) !== null) existing.push(file)
+    return existing
+  }
+
   async checkoutFiles(workdir: string, sha: string, files: string[]): Promise<void> {
     const wt = await this.worktree(workdir)
     const present: string[] = []

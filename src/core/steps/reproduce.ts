@@ -3,7 +3,7 @@ import { AgentError } from '../../ports/agent.js'
 import { InfrastructureError } from '../../ports/environment.js'
 import type { Deps } from '../../ports/deps.js'
 import { timeLeft } from '../budget.js'
-import { protectedViolations } from '../guards.js'
+import { overwrittenReason, protectedViolations } from '../guards.js'
 import { COULD_NOT_RUN, execPrefixOf } from './build.js'
 import { fixBranch } from '../labels.js'
 import { checkOutputMax, cleanOutput } from '../redact.js'
@@ -97,39 +97,56 @@ export async function reproduce(deps: Deps, rumba: RumbaConfig, ticket: Ticket, 
   }
 }
 
+/** How many times the agent may write the checks before one that changes existing files stops the ticket. */
+const MAX_WRITES = 2
+
 /**
  * Has the agent write the checks in a new worktree, commits them, guards the commit, and
  * removes the worktree. Null when no check matches a checkable criterion.
+ *
+ * Checks only add files. A commit that changes, replaces or deletes a file the base commit has
+ * (an earlier ticket's test of the same name, say) is taken off the branch, and the agent starts
+ * over once, told which files it may not touch. So every file the checks commit changes is the
+ * ticket's own, and a check file the base commit has is there unchanged; relocation relies on it.
  */
 async function writeChecks(
   deps: Deps, rumba: RumbaConfig, ticket: Ticket, checkable: Criterion[], branch: string,
 ): Promise<{ baseSha: string; checksSha: string; checks: Check[]; committed: string[] } | null> {
   const { workdir, baseSha } = await deps.workspace.prepare(branch, { fresh: true })
   try {
-    // When the rumba allows trial runs, the agent can see the project's own format, lint and
-    // type rules judge its check files before they are locked: nobody may change them after.
-    const trials = trialRuns(deps, rumba, workdir, {
-      branch, checks: [], lock: { files: [], hashes: {} }, since: baseSha, writingChecks: true,
-    })
-    const result = await deps.agent.run({
-      kind: 'write-checks', ticket, context: rumba.context, environmentKind: rumba.environment.kind, criteria: checkable,
-      timeoutMs: timeLeft(deps), ...execPrefixOf(rumba),
-      // The check files must pass the project's tests once the ticket is fixed, so the agent is told what they are.
-      ...(rumba.verify.test === undefined ? {} : { projectTestCommand: rumba.verify.test }), ...trials.task,
-    }, workdir, trials.trial)
-    if (result.kind !== 'write-checks') throw new Error(`Agent returned ${result.kind} for a write-checks task`)
+    let refused: string | undefined
+    for (let n = 1; n <= MAX_WRITES; n++) {
+      // When the rumba allows trial runs, the agent can see the project's own format, lint and
+      // type rules judge its check files before they are locked: nobody may change them after.
+      const trials = trialRuns(deps, rumba, workdir, {
+        branch, checks: [], lock: { files: [], hashes: {} }, since: baseSha, writingChecks: true,
+      })
+      const result = await deps.agent.run({
+        kind: 'write-checks', ticket, context: rumba.context, environmentKind: rumba.environment.kind, criteria: checkable,
+        timeoutMs: timeLeft(deps), ...execPrefixOf(rumba),
+        // The check files must pass the project's tests once the ticket is fixed, so the agent is told what they are.
+        ...(rumba.verify.test === undefined ? {} : { projectTestCommand: rumba.verify.test }), ...trials.task,
+        ...(refused === undefined ? {} : { failures: [{ criterionId: 'guard', output: refused }] }),
+      }, workdir, trials.trial)
+      if (result.kind !== 'write-checks') throw new Error(`Agent returned ${result.kind} for a write-checks task`)
 
-    const known = new Set(checkable.map((c) => c.id))
-    const checks = result.checks.filter((c) => known.has(c.criterionId))
-    if (checks.length === 0) return null
+      const known = new Set(checkable.map((c) => c.id))
+      const checks = result.checks.filter((c) => known.has(c.criterionId))
+      if (checks.length === 0) return null
 
-    // Always a new commit, so the before-run never points at the default branch's own commit.
-    const checksSha = await deps.workspace.commit(workdir, `test: rumba checks for ${ticket.ref}`, { allowEmpty: true })
-    if (checksSha === null) throw new Error('The workspace made no checks commit.')
-    const committed = await deps.workspace.changedFiles(workdir, baseSha)
-    const touched = protectedViolations(committed, rumba.environment.protected)
-    if (touched.length > 0) throw new AgentError(`The agent changed protected paths: ${touched.join(', ')}`)
-    return { baseSha, checksSha, checks, committed }
+      // Always a new commit, so the before-run never points at the default branch's own commit.
+      const checksSha = await deps.workspace.commit(workdir, `test: rumba checks for ${ticket.ref}`, { allowEmpty: true })
+      if (checksSha === null) throw new Error('The workspace made no checks commit.')
+      const committed = await deps.workspace.changedFiles(workdir, baseSha)
+      const touched = protectedViolations(committed, rumba.environment.protected)
+      if (touched.length > 0) throw new AgentError(`The agent changed protected paths: ${touched.join(', ')}`)
+      const overwritten = await deps.workspace.existingAt(workdir, baseSha, committed)
+      if (overwritten.length === 0) return { baseSha, checksSha, checks, committed }
+
+      refused = overwrittenReason(overwritten)
+      await deps.workspace.reset(workdir, baseSha)
+    }
+    throw new AgentError(`${refused} The agent did so ${MAX_WRITES} times, and checks may only add files.`)
   } finally {
     await cleanupQuietly(deps.workspace, workdir)
   }

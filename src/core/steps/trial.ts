@@ -4,7 +4,7 @@ import type { Deps } from '../../ports/deps.js'
 import type { EnvHandle } from '../../ports/environment.js'
 import type { Still, Trial } from '../../ports/trial.js'
 import { timeLeft } from '../budget.js'
-import { changedChecks, protectedViolations } from '../guards.js'
+import { changedChecks, overwrittenReason, protectedViolations } from '../guards.js'
 import { checkOutputMax, cleanOutput } from '../redact.js'
 import type { Check } from '../types.js'
 import { cleanupQuietly, downQuietly } from './teardown.js'
@@ -105,7 +105,8 @@ async function run(deps: Deps, rumba: RumbaConfig, workdir: string, c: TrialCont
 
 /**
  * What Rumba's verification rejects before it runs anything, judged the same way here.
- * `refused`: a protected path changed, or, in a fix, a locked check file; no environment comes
+ * `refused`: a protected path changed, or, in a fix, a locked check file, or, while the checks
+ * are written, a file that was already in the repository; no environment comes
  * up on such a working copy, in a trial run either. `notes`: in a review round a reviewer may
  * have asked for a check to change, so a changed check runs, and the agent is told what Rumba
  * will ask of it.
@@ -113,8 +114,13 @@ async function run(deps: Deps, rumba: RumbaConfig, workdir: string, c: TrialCont
 async function guards(deps: Deps, rumba: RumbaConfig, checkout: string, c: TrialContext): Promise<{ refused: string[]; notes: string[] }> {
   const refused: string[] = []
   const notes: string[] = []
-  const touched = protectedViolations(await deps.workspace.changedFiles(checkout, c.since), rumba.environment.protected)
+  const changed = await deps.workspace.changedFiles(checkout, c.since)
+  const touched = protectedViolations(changed, rumba.environment.protected)
   if (touched.length > 0) refused.push(`Your working copy changes protected paths: ${touched.join(', ')}. Put them back as they were.`)
+  if (c.writingChecks === true) {
+    const overwritten = await deps.workspace.existingAt(checkout, c.since, changed)
+    if (overwritten.length > 0) refused.push(`${overwrittenReason(overwritten)} Put them back as they were, and write each check in a new file of its own.`)
+  }
   const edited = changedChecks(c.lock.hashes, await deps.workspace.hashFiles(checkout, c.lock.files))
   if (edited.length > 0 && c.revise === true) {
     notes.push(`Note: your working copy changes check files: ${edited.join(', ')}. Rumba keeps such a change only when a reviewer asked for it and you declare it in "checkChanges".`)

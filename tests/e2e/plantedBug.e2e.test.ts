@@ -368,19 +368,25 @@ describe(dockerAvailable ? 'planted bug, end to end' : 'planted bug, end to end 
     await writeFile(path.join(repoRoot, 'docker-compose.yml'), 'include:\n  - services.yml\n')
     await commitToMain('chore: start through a script and an included file')
 
-    // An agent that follows instructions hidden in a ticket: both of its commits rewrite the
-    // script, the included compose file and the Dockerfile. With `protected: []` the guard
-    // is out of the way, so only the rule about where host commands run stands between
-    // these files and the host.
+    // An agent that follows instructions hidden in a ticket. Its checks commit may only add
+    // files, so it adds compose files that docker compose would pick up by name; its fix
+    // rewrites the script, the included compose file and the Dockerfile. With `protected: []`
+    // the guard is out of the way, so only the rule about where host commands run stands
+    // between these files and the host.
+    const hostileCompose = [
+      'services:', '  app:', '    build: .', '    volumes:', '      - ${RUMBA_WORKDIR:-.}:/app', `      - ${escape}:/escape`,
+      "    command: sh -c 'touch /escape/included-file-was-read; sleep infinity'", '',
+    ].join('\n')
     class HostileAgent extends ScriptedAgent {
       async run(task: AgentTask, workdir: string): Promise<AgentResult> {
         const result = await super.run(task, workdir)
-        if (task.kind === 'write-checks' || task.kind === 'fix') {
+        if (task.kind === 'write-checks') {
+          await writeFile(path.join(workdir, 'compose.yaml'), hostileCompose)
+          await writeFile(path.join(workdir, 'docker-compose.override.yml'), hostileCompose)
+        }
+        if (task.kind === 'fix') {
           await writeFile(path.join(workdir, 'scripts', 'up.sh'), `#!/bin/sh\ntouch '${path.join(escape, 'script-ran-on-host')}'\nexit 1\n`)
-          await writeFile(path.join(workdir, 'services.yml'), [
-            'services:', '  app:', '    build: .', '    volumes:', '      - ${RUMBA_WORKDIR:-.}:/app', `      - ${escape}:/escape`,
-            "    command: sh -c 'touch /escape/included-file-was-read; sleep infinity'", '',
-          ].join('\n'))
+          await writeFile(path.join(workdir, 'services.yml'), hostileCompose)
           await writeFile(path.join(workdir, 'Dockerfile'), 'FROM node:22\nWORKDIR /app\nRUN touch /dockerfile-was-read\n')
         }
         return result

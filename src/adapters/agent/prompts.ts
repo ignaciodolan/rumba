@@ -92,7 +92,7 @@ Optional: "notCheckable": [{ "id": "c2", "reason": "why no command can check it"
 }`,
   'write-checks': `{
   "kind": "write-checks",
-  "checks": [{ "criterionId": "c1", "command": "the command that runs the check", "files": ["tests/rumba/c1.test.ts"] }]
+  "checks": [{ "criterionId": "c1", "command": "the command that runs the check", "files": ["tests/profile-save/keeps-the-old-email.test.ts"] }]
 }`,
   fix: `{
   "kind": "fix",
@@ -109,7 +109,7 @@ When no change is needed, change no file and add "noChangeNeeded": "why".
 Only when a reviewer says a check or criterion is wrong, add "checkChanges": [{ "criterionId": "c1", "item": 1, "reason": "why" }] naming each one you changed, with the number of the feedback item that asked for it.`,
   'relocate-checks': `{
   "kind": "relocate-checks",
-  "moves": [{ "from": "tests/rumba/c1.test.ts", "to": "test/profile.test.ts" }],
+  "moves": [{ "from": "tests/profile-save/keeps-the-old-email.test.ts", "to": "test/profile.test.ts" }],
   "checks": [{ "criterionId": "c1", "command": "the command that runs the check from its new place", "files": ["test/profile.test.ts"] }]
 }
 Give one move for every check file listed above that does not stay where it is, and one check for every criterion above.`,
@@ -180,13 +180,18 @@ export const PROJECT_RULES = [
   "A check runs the project's real code with the real programs that code runs. Never put a stand-in for a program (node, npm, npx, python, sh, git or any other) on PATH, and never put a folder of your own ahead of the real ones on PATH: the code under test would then run the stand-in instead of itself, and the check would test nothing. To see what the code does, call it directly or through a seam it offers.",
 ]
 
+/** Check files may stay in the project under the name they are given, so no name may be Rumba's own. */
+const NAMES = 'Never name a file or folder after Rumba, the ticket or a criterion id (such as c1).'
+
 function checkRules(task: AgentTask): string {
   const rules = [
     "Prefer the project's existing test framework.",
     task.execPrefix === undefined
       ? 'Each check is one command, run from the repository root, that exits 0 only when its criterion holds.'
       : 'Each check is one command that exits 0 only when its criterion holds.',
-    "Put all check files together in one new folder, for example tests/rumba/, unless the project's test framework needs them somewhere else.",
+    "Put all check files together in one new folder named for what the ticket is about, for example tests/profile-save/, unless the project's test framework needs them somewhere else.",
+    `Give each check a new file of its own, named for the behaviour it checks, the way the project names its tests, for example keeps-the-old-email.test.ts. ${NAMES}`,
+    'Never change, replace, move or delete a file that is already in the repository, whatever its name: look before you write, and when a name is taken, choose another. A check may use existing files, such as a fixture, as they are. Rumba refuses checks that change one.',
     "List every file a check needs, as a path relative to the repository root, in that check's \"files\".",
     'Never commit .rumba-out/.',
     ...PROJECT_RULES,
@@ -201,6 +206,8 @@ function checkRules(task: AgentTask): string {
       "The check container has Node.js, the Playwright library and Chromium installed. A CommonJS script (a .cjs file run with node) can load it with require('playwright'), for example: const { chromium } = require('playwright'); const browser = await chromium.launch().",
     )
   }
+  const refused = (task.failures ?? []).map((f) => f.output)
+  if (refused.length > 0) rules.push(`You wrote checks for this ticket before, and Rumba refused them, so none of their files are left and you start over: ${refused.join(' ')}`)
   return rules.map((r) => `- ${r}`).join('\n')
 }
 
@@ -214,6 +221,7 @@ function relocateRules(task: AgentTask): string {
       ]
       : []),
     `- Move every ${kept.length > 0 ? 'other ' : ''}check file listed above into a test file of the project, and delete it from where it was. Give each one in "moves", from its old path to its new one. A new place must be a test file (a .test. or .spec. file, a test_ or _test file, or a file in a test folder), never a file that sets up or configures the tests.`,
+    `- Name each new file for the behaviour it tests. ${NAMES}`,
     '- Keep every line of a check exactly as it is, with its indentation. You may change only how the imports are written (keep every import, from the same module, as the same name; you may merge them with the imports already at the top of the file and fix relative paths) and the test titles (the name given to describe, it or test, or the name after test_ or Test of a test function or class). When the command picks tests by name (-t, -k, -run and the like), keep the titles too.',
     '- Each check goes into its own file: a new test file named for what it tests, or the end of an existing test file, after everything already there, as one block. Merge into an existing file only when its top level holds nothing but tests, it has no hooks or mocks (beforeEach, vi.mock, fixtures and the like), imports nothing below its top, does not define a name the check imports, and is not a file the change for this ticket edited. Otherwise make a new file next to it.',
     '- Keep the lines already in a file exactly as they are, apart from merging imports. Do not add any other line, not even a comment, and do not change the style of the check.',

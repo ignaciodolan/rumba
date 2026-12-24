@@ -11,7 +11,7 @@ export interface AgentTask {
   documents?: LinkedDocument[]
   criteria?: Criterion[]
   checks?: Check[]
-  /** Also carries guard violations, criterionId 'guard'. */
+  /** Also carries guard violations, criterionId 'guard'. Write-checks tasks: why Rumba refused the checks written before. */
   failures?: { criterionId: string; output: string }[]
   /** Fix tasks: files whose content Rumba guards, which the agent must not change. Relocate tasks: check files that were in the repository before Rumba's checks, which stay where they are. */
   lockedFiles?: string[]
